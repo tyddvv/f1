@@ -179,10 +179,7 @@ impl DiskManager {
         if block_num != expected {
             return Err(io::Error::new(
                 io::ErrorKind::InvalidInput,
-                format!(
-                    "mdextend expected block {} (current nblocks), got {}",
-                    expected, block_num
-                ),
+                format!("mdextend expected block {expected} (current nblocks), got {block_num}"),
             ));
         }
         self.write_page(locator, fork, block_num, page)
@@ -244,7 +241,7 @@ impl DiskManager {
         ctid: ItemPointer,
     ) -> io::Result<Option<Vec<u8>>> {
         let page = self.read_page(locator, fork, ctid.block)?;
-        Ok(page.get_item(ctid.offset).map(|slice| slice.to_vec()))
+        Ok(page.get_item(ctid.offset).map(<[u8]>::to_vec))
     }
 
     /// Fsyncs all existing segments of a relation fork to durable storage (mirrors `mdsync`).
@@ -313,7 +310,7 @@ impl DiskManager {
             segment,
         };
 
-        if !cache.contains_key(&key) {
+        if let std::collections::hash_map::Entry::Vacant(e) = cache.entry(key) {
             if create {
                 fs::create_dir_all(locator.parent_dir(&self.pg_data))?;
             }
@@ -323,7 +320,7 @@ impl DiskManager {
                 .write(true)
                 .create(create)
                 .open(path)?;
-            cache.insert(key, file);
+            e.insert(file);
         }
 
         Ok(cache.get_mut(&key).expect("segment fd must be cached"))

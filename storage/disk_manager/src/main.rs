@@ -1,3 +1,5 @@
+//! Demo binary illustrating PostgreSQL relation files, slotted pages, and segment rollover.
+
 use disk_manager::{DiskManager, ForkNumber, Page, RelFileLocator, BLCKSZ, TEMPLATE1_DB_OID};
 use std::path::PathBuf;
 
@@ -38,13 +40,26 @@ fn main() -> std::io::Result<()> {
     dm.sync(rel_6783, ForkNumber::Main)?;
 
     println!("=== Relation base/1/6783 ===");
-    println!("Path:   {}", rel_6783.segment_path(&pg_data, ForkNumber::Main, 0).display());
-    println!("Blocks: {} ({} bytes each)", dm.nblocks(rel_6783, ForkNumber::Main)?, BLCKSZ);
+    println!(
+        "Path:   {}",
+        rel_6783
+            .segment_path(&pg_data, ForkNumber::Main, 0)
+            .display()
+    );
+    println!(
+        "Blocks: {} ({} bytes each)",
+        dm.nblocks(rel_6783, ForkNumber::Main)?,
+        BLCKSZ
+    );
     for ctid in &ctids {
         let bytes = dm.read_tuple(rel_6783, ForkNumber::Main, *ctid)?.unwrap();
         println!("  ctid {} -> {}", ctid, String::from_utf8_lossy(&bytes));
     }
-    println!("  ctid {} -> <{} bytes of 'X'>", large_ctid, large_tuple.len());
+    println!(
+        "  ctid {} -> <{} bytes of 'X'>",
+        large_ctid,
+        large_tuple.len()
+    );
 
     let page0 = dm.read_page(rel_6783, ForkNumber::Main, 0)?;
     let hdr0 = page0.header();
@@ -66,7 +81,7 @@ fn main() -> std::io::Result<()> {
 
     for block in 0..3 {
         let mut p = Page::new();
-        p.add_item(format!("segment-demo block={}", block).as_bytes())
+        p.add_item(format!("segment-demo block={block}").as_bytes())
             .expect("tuple fits");
         p.set_checksum();
         seg_dm.extend_page(rel_6784, ForkNumber::Main, block, &p)?;

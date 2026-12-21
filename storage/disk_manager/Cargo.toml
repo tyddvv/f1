@@ -1,8 +1,10 @@
 [package]
 name = "disk_manager"
-version = "0.1.0"
-edition = "2021"
-description = "PostgreSQL-style disk manager (md.c), relfile paths, and 8 KiB slotted pages in Rust"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "PostgreSQL-style disk manager (md.c), relfile paths, and 8 KiB slotted pages"
 
 [lib]
 name = "disk_manager"
@@ -11,3 +13,6 @@ path = "src/lib.rs"
 [[bin]]
 name = "disk_manager"
 path = "src/main.rs"
+
+[lints]
+workspace = true

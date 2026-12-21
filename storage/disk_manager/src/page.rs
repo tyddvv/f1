@@ -45,7 +45,9 @@ pub type OffsetNumber = u16;
 /// Physical address of a tuple within a relation (`ItemPointerData` / `ctid`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ItemPointer {
+    /// Zero-based block number within the relation fork.
     pub block: BlockNumber,
+    /// One-based line pointer offset within the page.
     pub offset: OffsetNumber,
 }
 
@@ -59,7 +61,12 @@ impl fmt::Display for ItemPointer {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PageError {
     /// Tuple does not fit in the page's remaining free space.
-    NotEnoughSpace { requested: usize, available: usize },
+    NotEnoughSpace {
+        /// Total bytes required (tuple length + optional line pointer).
+        requested: usize,
+        /// Remaining free bytes between `pd_lower` and `pd_upper`.
+        available: usize,
+    },
     /// Offset number is 0 or exceeds the number of line pointers on the page.
     InvalidOffset(OffsetNumber),
     /// Tuple payload exceeds the 15-bit `lp_len` field or `MAX_TUPLE_SIZE`.
@@ -74,11 +81,10 @@ impl fmt::Display for PageError {
                 available,
             } => write!(
                 f,
-                "not enough space on page (requested {} bytes, available {} bytes)",
-                requested, available
+                "not enough space on page (requested {requested} bytes, available {available} bytes)"
             ),
-            PageError::InvalidOffset(off) => write!(f, "invalid offset number: {}", off),
-            PageError::TupleTooLarge(len) => write!(f, "tuple too large: {} bytes", len),
+            PageError::InvalidOffset(off) => write!(f, "invalid offset number: {off}"),
+            PageError::TupleTooLarge(len) => write!(f, "tuple too large: {len} bytes"),
         }
     }
 }
@@ -89,9 +95,13 @@ impl std::error::Error for PageError {}
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ItemFlags {
+    /// Slot is free and may be reused by a subsequent insert.
     Unused = 0,
+    /// Slot points to a live tuple payload on this page.
     Normal = 1,
+    /// Slot is a HOT redirect to another line pointer on this page.
     Redirect = 2,
+    /// Slot's tuple is dead and awaiting reclamation by VACUUM.
     Dead = 3,
 }
 
@@ -114,18 +124,23 @@ impl ItemFlags {
 /// - bits 17..32: `lp_len`   (byte length of tuple)
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ItemId {
+    /// Byte offset to the tuple from the start of the page.
     pub lp_off: u16,
+    /// Line pointer state flags.
     pub lp_flags: ItemFlags,
+    /// Byte length of the tuple payload.
     pub lp_len: u16,
 }
 
 impl ItemId {
+    /// Packs `ItemId` into PostgreSQL's 32-bit `ItemIdData` representation.
     pub fn pack(self) -> u32 {
         (self.lp_off as u32 & 0x7FFF)
             | ((self.lp_flags as u32 & 0b11) << 15)
             | ((self.lp_len as u32 & 0x7FFF) << 17)
     }
 
+    /// Unpacks a 32-bit `ItemIdData` value into an `ItemId`.
     pub fn unpack(raw: u32) -> Self {
         Self {
             lp_off: (raw & 0x7FFF) as u16,
@@ -171,7 +186,9 @@ impl Default for Page {
 impl Page {
     /// Initializes an empty 8 KiB page with standard `PageHeaderData`.
     pub fn new() -> Self {
-        let mut page = Self { data: [0u8; BLCKSZ] };
+        let mut page = Self {
+            data: [0u8; BLCKSZ],
+        };
         let header = PageHeader {
             pd_lsn: 0,
             pd_checksum: 0,
@@ -284,12 +301,11 @@ impl Page {
         self.data[new_upper..new_upper + tuple.len()].copy_from_slice(tuple);
         header.pd_upper = new_upper as u16;
 
-        let offset_num = match reusable_slot {
-            Some(slot) => slot,
-            None => {
-                header.pd_lower += ITEM_ID_SIZE as u16;
-                (count + 1) as OffsetNumber
-            }
+        let offset_num = if let Some(slot) = reusable_slot {
+            slot
+        } else {
+            header.pd_lower += ITEM_ID_SIZE as u16;
+            (count + 1) as OffsetNumber
         };
 
         self.set_header(header);

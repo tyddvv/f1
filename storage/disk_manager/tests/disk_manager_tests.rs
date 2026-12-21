@@ -1,3 +1,5 @@
+//! Integration tests for `disk_manager`, relfile paths, and 8 KiB slotted pages.
+
 use disk_manager::{
     DiskManager, ForkNumber, ItemFlags, ItemId, ItemPointer, Page, PageError, RelFileLocator,
     BLCKSZ, ITEM_ID_SIZE, PAGE_HEADER_SIZE, TEMPLATE1_DB_OID,
@@ -11,7 +13,7 @@ fn temp_pg_data(name: &str) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .unwrap()
         .as_nanos();
-    let dir = std::env::temp_dir().join(format!("pg_dm_{}_{}", name, nanos));
+    let dir = std::env::temp_dir().join(format!("pg_dm_{name}_{nanos}"));
     fs::create_dir_all(&dir).unwrap();
     dir
 }
