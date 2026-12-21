@@ -1,0 +1,13 @@
+[package]
+name = "f1-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Interactive CLI client for f1"
+
+[dependencies]
+common = { path = "../../common" }
+
+[lints]
+workspace = true

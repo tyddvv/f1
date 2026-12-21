@@ -1,0 +1,15 @@
+[package]
+name = "f1d"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "f1 distributed database server daemon"
+
+[dependencies]
+common = { path = "../../common" }
+execution = { path = "../../execution" }
+sql = { path = "../../sql" }
+
+[lints]
+workspace = true
