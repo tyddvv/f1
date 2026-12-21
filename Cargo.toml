@@ -1,11 +1,19 @@
 [workspace]
 resolver = "2"
 members = [
-    "query_planner",
-    "executor",
-    "access_methods",
-    "buffer_pool",
-    "storage/disk_manager",
+    "common",
+    "storage",
+    "buffer",
+    "access",
+    "catalog",
+    "sql",
+    "execution",
+    "txn",
+    "wal",
+    "raft",
+    "rpc",
+    "bin/f1d",
+    "bin/f1-cli",
 ]
 
 [workspace.package]
@@ -21,7 +29,6 @@ missing_docs = "warn"
 [workspace.lints.clippy]
 all = { level = "warn", priority = -1 }
 pedantic = { level = "warn", priority = -1 }
-# Allow common noisy pedantic lints in early storage/engine code
 module_name_repetitions = "allow"
 must_use_candidate = "allow"
 cast_possible_truncation = "allow"

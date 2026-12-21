@@ -2,4 +2,5 @@
 target/
 
 # Generated PostgreSQL data directory from demo binary
+storage/pg_data/
 storage/disk_manager/pg_data/

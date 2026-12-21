@@ -3,32 +3,87 @@
 version = 4
 
 [[package]]
-name = "access_methods"
+name = "access"
 version = "0.1.0"
 dependencies = [
- "buffer_pool",
+ "buffer",
  "disk_manager",
 ]
 
 [[package]]
-name = "buffer_pool"
+name = "buffer"
 version = "0.1.0"
 dependencies = [
  "disk_manager",
 ]
+
+[[package]]
+name = "catalog"
+version = "0.1.0"
+dependencies = [
+ "common",
+]
+
+[[package]]
+name = "common"
+version = "0.1.0"
 
 [[package]]
 name = "disk_manager"
 version = "0.1.0"
 
 [[package]]
-name = "executor"
+name = "execution"
 version = "0.1.0"
 dependencies = [
- "access_methods",
- "query_planner",
+ "access",
+ "sql",
 ]
 
 [[package]]
-name = "query_planner"
+name = "f1-cli"
 version = "0.1.0"
+dependencies = [
+ "common",
+]
+
+[[package]]
+name = "f1d"
+version = "0.1.0"
+dependencies = [
+ "common",
+ "execution",
+ "sql",
+]
+
+[[package]]
+name = "raft"
+version = "0.1.0"
+dependencies = [
+ "common",
+]
+
+[[package]]
+name = "rpc"
+version = "0.1.0"
+dependencies = [
+ "common",
+]
+
+[[package]]
+name = "sql"
+version = "0.1.0"
+
+[[package]]
+name = "txn"
+version = "0.1.0"
+dependencies = [
+ "common",
+]
+
+[[package]]
+name = "wal"
+version = "0.1.0"
+dependencies = [
+ "common",
+]
