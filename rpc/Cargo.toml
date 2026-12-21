@@ -1,0 +1,13 @@
+[package]
+name = "rpc"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Inter-node RPC protocol and transport abstractions"
+
+[dependencies]
+common = { path = "../common" }
+
+[lints]
+workspace = true

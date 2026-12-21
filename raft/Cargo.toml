@@ -1,0 +1,13 @@
+[package]
+name = "raft"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Raft consensus protocol for replicated state machines and failover"
+
+[dependencies]
+common = { path = "../common" }
+
+[lints]
+workspace = true
