@@ -1,0 +1,13 @@
+[package]
+name = "txn"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Transaction management, MVCC snapshots, and concurrency control"
+
+[dependencies]
+common = { path = "../common" }
+
+[lints]
+workspace = true

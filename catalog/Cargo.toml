@@ -1,0 +1,13 @@
+[package]
+name = "catalog"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "System catalogs storing schema, tables, columns, and index metadata"
+
+[dependencies]
+common = { path = "../common" }
+
+[lints]
+workspace = true
