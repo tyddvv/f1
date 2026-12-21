@@ -7,21 +7,27 @@ Thanks for helping build `f1`!
 Before opening a pull request, run the same checks enforced by CI:
 
 ```bash
+make check
+```
+
+Or individually:
+
+```bash
 cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
-cargo doc --workspace --no-deps
+RUSTDOCFLAGS="-D warnings" cargo doc --workspace --no-deps
 ```
 
 ## Architecture Boundaries
 
-Keep dependencies flowing downward through the layered workspace:
+Keep dependencies flowing cleanly along the workspace layers:
 
 ```
-query_planner -> executor -> access_methods -> buffer_pool -> storage/disk_manager
+sql -> execution -> access -> buffer -> storage
 ```
 
-Avoid introducing circular dependencies or bypassing a layer directly.
+Cross-cutting crates (`common`, `catalog`, `txn`, `wal`, `raft`, `rpc`) should stay minimal and avoid circular dependencies.
 
 ## Commit Style
 
