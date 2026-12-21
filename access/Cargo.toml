@@ -1,0 +1,14 @@
+[package]
+name = "access"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Table and index access methods (heap scans, inserts, B-tree) over buffer"
+
+[dependencies]
+buffer = { path = "../buffer" }
+disk_manager = { package = "disk_manager", path = "../storage" }
+
+[lints]
+workspace = true

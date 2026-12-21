@@ -1,10 +1,10 @@
 [package]
-name = "query_planner"
+name = "sql"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "Logical and physical query planner and optimizer"
+description = "SQL parser, analyzer, logical and physical query planner"
 
 [lints]
 workspace = true

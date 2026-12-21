@@ -1,10 +1,9 @@
-//! Access methods (Layer 3).
+//! Access methods (heap scans, index lookups, tuple mutations).
 //!
-//! Translates logical table and index operations (sequential scans, index
-//! lookups, heap tuple inserts/updates/deletes) into page-level requests
-//! against the [`buffer_pool`].
+//! Translates logical table and index operations into page-level requests
+//! against the [`buffer`] crate.
 
-use buffer_pool::BufferPoolManager;
+use buffer::BufferPoolManager;
 use disk_manager::RelFileLocator;
 
 /// Descriptor for a heap relation accessed via sequential or TID scans.

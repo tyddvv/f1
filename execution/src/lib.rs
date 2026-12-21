@@ -1,11 +1,10 @@
-//! Operator executor (Layer 2).
+//! Operator executor.
 //!
-//! Executes physical [`PlanNode`] trees produced by [`query_planner`] using
-//! the Volcano (iterator) model, delegating storage reads and writes to
-//! [`access_methods`].
+//! Executes physical [`PlanNode`] trees produced by [`sql`] using the Volcano
+//! (iterator) model, delegating storage reads and writes to [`access`].
 
-use access_methods::TableAccessMethod;
-use query_planner::PlanNode;
+use access::TableAccessMethod;
+use sql::PlanNode;
 
 /// Runs a physical query plan against the storage engine.
 pub struct Executor<'a> {
