@@ -1,0 +1,5 @@
+# Rust build artifacts
+target/
+
+# Generated PostgreSQL data directory from demo binary
+storage/disk_manager/pg_data/
