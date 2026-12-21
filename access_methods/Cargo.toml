@@ -1,0 +1,14 @@
+[package]
+name = "access_methods"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "Table and index access methods (heap scans, inserts, B-tree) over buffer_pool"
+
+[dependencies]
+buffer_pool = { path = "../buffer_pool" }
+disk_manager = { path = "../storage/disk_manager" }
+
+[lints]
+workspace = true
