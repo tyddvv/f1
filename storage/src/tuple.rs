@@ -326,3 +326,350 @@ impl HeapTupleHeader {
         })
     }
 }
+
+/// Supported SQL column types and their PostgreSQL alignment rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttrType {
+    /// 1-byte boolean (`bool`, align 1).
+    Bool,
+    /// 2-byte signed integer (`SMALLINT` / `int2`, align 2).
+    Int2,
+    /// 4-byte signed integer (`INT` / `int4`, align 4).
+    Int4,
+    /// 8-byte signed integer (`BIGINT` / `int8`, align 8).
+    Int8,
+    /// 4-byte IEEE-754 float (`FLOAT` / `REAL` / `float4`, align 4).
+    Float4,
+    /// 8-byte IEEE-754 double (`DOUBLE` / `DOUBLE PRECISION` / `float8`, align 8).
+    Float8,
+    /// Variable-length UTF-8 string (`TEXT` / `VARCHAR`, 4-byte varlena header, align 4).
+    Text,
+    /// Variable-length binary bytes (`BYTEA`, 4-byte varlena header, align 4).
+    Bytea,
+}
+
+impl AttrType {
+    /// Returns the alignment requirement in bytes (`attalign` in `pg_attribute`).
+    pub const fn align(self) -> usize {
+        match self {
+            AttrType::Bool => 1,
+            AttrType::Int2 => 2,
+            AttrType::Int4 | AttrType::Float4 | AttrType::Text | AttrType::Bytea => 4,
+            AttrType::Int8 | AttrType::Float8 => 8,
+        }
+    }
+
+    /// Returns `true` if this is a variable-length (varlena) type.
+    pub const fn is_varwidth(self) -> bool {
+        matches!(self, AttrType::Text | AttrType::Bytea)
+    }
+
+    /// Returns the human-readable type name for error reporting.
+    pub const fn name(self) -> &'static str {
+        match self {
+            AttrType::Bool => "BOOL",
+            AttrType::Int2 => "INT2",
+            AttrType::Int4 => "INT4",
+            AttrType::Int8 => "INT8",
+            AttrType::Float4 => "FLOAT4",
+            AttrType::Float8 => "FLOAT8",
+            AttrType::Text => "TEXT",
+            AttrType::Bytea => "BYTEA",
+        }
+    }
+}
+
+/// Column definition mirroring a subset of `pg_attribute` (`Form_pg_attribute`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ColumnDef {
+    /// Column name.
+    pub name: String,
+    /// Column data type.
+    pub ty: AttrType,
+    /// Whether `NULL` values are forbidden (`attnotnull`).
+    pub not_null: bool,
+}
+
+impl ColumnDef {
+    /// Creates a new column definition.
+    pub fn new(name: impl Into<String>, ty: AttrType, not_null: bool) -> Self {
+        Self {
+            name: name.into(),
+            ty,
+            not_null,
+        }
+    }
+}
+
+/// Runtime value of a single tuple attribute.
+#[derive(Debug, Clone, PartialEq)]
+pub enum Datum {
+    /// SQL `NULL` (occupies 0 bytes in user data; cleared bit in `t_bits`).
+    Null,
+    /// Boolean value (`1` byte).
+    Bool(bool),
+    /// 16-bit integer (`2` bytes LE).
+    Int2(i16),
+    /// 32-bit integer (`4` bytes LE).
+    Int4(i32),
+    /// 64-bit integer (`8` bytes LE).
+    Int8(i64),
+    /// 32-bit float (`4` bytes LE).
+    Float4(f32),
+    /// 64-bit float (`8` bytes LE).
+    Float8(f64),
+    /// Variable-length UTF-8 text (4-byte length prefix + UTF-8 bytes).
+    Text(String),
+    /// Variable-length byte array (4-byte length prefix + raw bytes).
+    Bytea(Vec<u8>),
+}
+
+impl Datum {
+    /// Returns the runtime type name for error reporting.
+    pub const fn type_name(&self) -> &'static str {
+        match self {
+            Datum::Null => "NULL",
+            Datum::Bool(_) => "BOOL",
+            Datum::Int2(_) => "INT2",
+            Datum::Int4(_) => "INT4",
+            Datum::Int8(_) => "INT8",
+            Datum::Float4(_) => "FLOAT4",
+            Datum::Float8(_) => "FLOAT8",
+            Datum::Text(_) => "TEXT",
+            Datum::Bytea(_) => "BYTEA",
+        }
+    }
+
+    fn matches_type(&self, ty: AttrType) -> bool {
+        matches!(
+            (self, ty),
+            (Datum::Bool(_), AttrType::Bool)
+                | (Datum::Int2(_), AttrType::Int2)
+                | (Datum::Int4(_), AttrType::Int4)
+                | (Datum::Int8(_), AttrType::Int8)
+                | (Datum::Float4(_), AttrType::Float4)
+                | (Datum::Float8(_), AttrType::Float8)
+                | (Datum::Text(_), AttrType::Text)
+                | (Datum::Bytea(_), AttrType::Bytea)
+        )
+    }
+}
+
+/// Complete heap tuple (`HeapTupleHeaderData` + aligned attribute data bytes).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct HeapTuple {
+    /// Decoded tuple header.
+    pub header: HeapTupleHeader,
+    /// Complete serialized bytes (header + null bitmap + padding + attribute data).
+    pub data: Vec<u8>,
+}
+
+impl HeapTuple {
+    /// Builds a serialized PostgreSQL-style heap tuple from `schema` and `values`
+    /// in `CREATE TABLE` order (mirrors `heap_form_tuple`).
+    ///
+    /// - Attributes are stored in column declaration order.
+    /// - Each non-NULL attribute is aligned according to [`AttrType::align`].
+    /// - `NULL` attributes set `HEAP_HASNULL`, clear their bit in `t_bits`, and
+    ///   consume zero bytes in the data area.
+    /// - Variable-length (`Text`, `Bytea`) attributes set `HEAP_HASVARWIDTH` and
+    ///   are prefixed with a 4-byte little-endian byte length.
+    pub fn form(
+        t_xmin: TransactionId,
+        t_cid: CommandId,
+        t_ctid: ItemPointer,
+        schema: &[ColumnDef],
+        values: &[Datum],
+    ) -> Result<Self, TupleError> {
+        if schema.len() != values.len() {
+            return Err(TupleError::AttributeCountMismatch {
+                expected: schema.len(),
+                actual: values.len(),
+            });
+        }
+
+        let mut has_nulls = false;
+        let mut has_varwidth = false;
+
+        for (col_idx, (col, val)) in schema.iter().zip(values.iter()).enumerate() {
+            if matches!(val, Datum::Null) {
+                if col.not_null {
+                    return Err(TupleError::NullNotAllowed { column: col_idx });
+                }
+                has_nulls = true;
+            } else {
+                if !val.matches_type(col.ty) {
+                    return Err(TupleError::TypeMismatch {
+                        column: col_idx,
+                        expected: col.ty.name(),
+                        actual: val.type_name(),
+                    });
+                }
+                if col.ty.is_varwidth() {
+                    has_varwidth = true;
+                }
+            }
+        }
+
+        let mut header =
+            HeapTupleHeader::new(t_xmin, t_cid, t_ctid, schema.len(), has_nulls, has_varwidth)?;
+
+        if has_nulls {
+            for (col_idx, val) in values.iter().enumerate() {
+                if matches!(val, Datum::Null) {
+                    header.set_null(col_idx);
+                }
+            }
+        }
+
+        let mut data = header.encode();
+
+        for (col, val) in schema.iter().zip(values.iter()) {
+            if matches!(val, Datum::Null) {
+                continue;
+            }
+
+            let aligned = align_up(data.len(), col.ty.align());
+            if aligned > data.len() {
+                data.resize(aligned, 0);
+            }
+
+            match val {
+                Datum::Null => unreachable!(),
+                Datum::Bool(v) => data.push(u8::from(*v)),
+                Datum::Int2(v) => data.extend_from_slice(&v.to_le_bytes()),
+                Datum::Int4(v) => data.extend_from_slice(&v.to_le_bytes()),
+                Datum::Int8(v) => data.extend_from_slice(&v.to_le_bytes()),
+                Datum::Float4(v) => data.extend_from_slice(&v.to_le_bytes()),
+                Datum::Float8(v) => data.extend_from_slice(&v.to_le_bytes()),
+                Datum::Text(s) => {
+                    let bytes = s.as_bytes();
+                    data.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    data.extend_from_slice(bytes);
+                }
+                Datum::Bytea(bytes) => {
+                    data.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
+                    data.extend_from_slice(bytes);
+                }
+            }
+        }
+
+        Ok(Self { header, data })
+    }
+
+    /// Decodes raw tuple bytes into `(HeapTupleHeader, Vec<Datum>)` using `schema`
+    /// (mirrors `heap_deform_tuple`).
+    pub fn deform(bytes: &[u8], schema: &[ColumnDef]) -> Result<(HeapTupleHeader, Vec<Datum>), TupleError> {
+        let header = HeapTupleHeader::decode(bytes)?;
+        if header.natts() != schema.len() {
+            return Err(TupleError::AttributeCountMismatch {
+                expected: schema.len(),
+                actual: header.natts(),
+            });
+        }
+
+        let mut cursor = header.t_hoff as usize;
+        let mut values = Vec::with_capacity(schema.len());
+
+        for (col_idx, col) in schema.iter().enumerate() {
+            if header.is_null(col_idx) {
+                values.push(Datum::Null);
+                continue;
+            }
+
+            cursor = align_up(cursor, col.ty.align());
+
+            let datum = match col.ty {
+                AttrType::Bool => {
+                    ensure_bytes(bytes, cursor, 1)?;
+                    let v = bytes[cursor] != 0;
+                    cursor += 1;
+                    Datum::Bool(v)
+                }
+                AttrType::Int2 => {
+                    ensure_bytes(bytes, cursor, 2)?;
+                    let v = i16::from_le_bytes(bytes[cursor..cursor + 2].try_into().unwrap());
+                    cursor += 2;
+                    Datum::Int2(v)
+                }
+                AttrType::Int4 => {
+                    ensure_bytes(bytes, cursor, 4)?;
+                    let v = i32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+                    cursor += 4;
+                    Datum::Int4(v)
+                }
+                AttrType::Int8 => {
+                    ensure_bytes(bytes, cursor, 8)?;
+                    let v = i64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                    cursor += 8;
+                    Datum::Int8(v)
+                }
+                AttrType::Float4 => {
+                    ensure_bytes(bytes, cursor, 4)?;
+                    let v = f32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap());
+                    cursor += 4;
+                    Datum::Float4(v)
+                }
+                AttrType::Float8 => {
+                    ensure_bytes(bytes, cursor, 8)?;
+                    let v = f64::from_le_bytes(bytes[cursor..cursor + 8].try_into().unwrap());
+                    cursor += 8;
+                    Datum::Float8(v)
+                }
+                AttrType::Text => {
+                    ensure_bytes(bytes, cursor, 4)?;
+                    let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                    cursor += 4;
+                    ensure_bytes(bytes, cursor, len)?;
+                    let s = String::from_utf8_lossy(&bytes[cursor..cursor + len]).into_owned();
+                    cursor += len;
+                    Datum::Text(s)
+                }
+                AttrType::Bytea => {
+                    ensure_bytes(bytes, cursor, 4)?;
+                    let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                    cursor += 4;
+                    ensure_bytes(bytes, cursor, len)?;
+                    let b = bytes[cursor..cursor + len].to_vec();
+                    cursor += len;
+                    Datum::Bytea(b)
+                }
+            };
+
+            values.push(datum);
+        }
+
+        Ok((header, values))
+    }
+
+    /// Returns the total byte length of the encoded tuple (header + data).
+    pub fn len(&self) -> usize {
+        self.data.len()
+    }
+
+    /// Returns `true` if the tuple contains no bytes (always `false` for valid tuples).
+    pub fn is_empty(&self) -> bool {
+        self.data.is_empty()
+    }
+
+    /// Returns the raw encoded tuple bytes ready to be passed to [`crate::page::Page::add_item`].
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.data
+    }
+
+    /// Returns the user-data slice starting at `t_hoff`.
+    pub fn user_data(&self) -> &[u8] {
+        &self.data[self.header.t_hoff as usize..]
+    }
+}
+
+fn ensure_bytes(bytes: &[u8], cursor: usize, needed: usize) -> Result<(), TupleError> {
+    let end = cursor.saturating_add(needed);
+    if end > bytes.len() {
+        return Err(TupleError::Truncated {
+            expected: end,
+            actual: bytes.len(),
+        });
+    }
+    Ok(())
+}
