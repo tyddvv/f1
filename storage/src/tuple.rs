@@ -24,6 +24,7 @@
 //! **NOT NULL** and `0` when attribute `i` is **NULL**. NULL attributes take
 //! zero bytes in the user data area.
 
+use crate::numeric::Numeric;
 use crate::page::ItemPointer;
 use std::fmt;
 
@@ -359,6 +360,8 @@ pub enum AttrType {
     Text,
     /// Variable-length binary bytes (`BYTEA`, 4-byte varlena header, align 4).
     Bytea,
+    /// Exact arbitrary-precision decimal (`NUMERIC` / `DECIMAL`, base-10000 varlena, align 4).
+    Numeric,
 }
 
 impl AttrType {
@@ -367,14 +370,18 @@ impl AttrType {
         match self {
             AttrType::Bool => 1,
             AttrType::Int2 => 2,
-            AttrType::Int4 | AttrType::Float4 | AttrType::Text | AttrType::Bytea => 4,
+            AttrType::Int4
+            | AttrType::Float4
+            | AttrType::Text
+            | AttrType::Bytea
+            | AttrType::Numeric => 4,
             AttrType::Int8 | AttrType::Float8 => 8,
         }
     }
 
     /// Returns `true` if this is a variable-length (varlena) type.
     pub const fn is_varwidth(self) -> bool {
-        matches!(self, AttrType::Text | AttrType::Bytea)
+        matches!(self, AttrType::Text | AttrType::Bytea | AttrType::Numeric)
     }
 
     /// Returns the human-readable type name for error reporting.
@@ -388,6 +395,7 @@ impl AttrType {
             AttrType::Float8 => "FLOAT8",
             AttrType::Text => "TEXT",
             AttrType::Bytea => "BYTEA",
+            AttrType::Numeric => "NUMERIC",
         }
     }
 }
@@ -435,6 +443,8 @@ pub enum Datum {
     Text(String),
     /// Variable-length byte array (4-byte length prefix + raw bytes).
     Bytea(Vec<u8>),
+    /// Exact arbitrary-precision decimal (4-byte length prefix + base-10000 payload).
+    Numeric(Numeric),
 }
 
 impl Datum {
@@ -450,6 +460,7 @@ impl Datum {
             Datum::Float8(_) => "FLOAT8",
             Datum::Text(_) => "TEXT",
             Datum::Bytea(_) => "BYTEA",
+            Datum::Numeric(_) => "NUMERIC",
         }
     }
 
@@ -464,6 +475,7 @@ impl Datum {
                 | (Datum::Float8(_), AttrType::Float8)
                 | (Datum::Text(_), AttrType::Text)
                 | (Datum::Bytea(_), AttrType::Bytea)
+                | (Datum::Numeric(_), AttrType::Numeric)
         )
     }
 }
@@ -565,6 +577,11 @@ impl HeapTuple {
                     data.extend_from_slice(&(bytes.len() as u32).to_le_bytes());
                     data.extend_from_slice(bytes);
                 }
+                Datum::Numeric(n) => {
+                    let encoded = n.encode();
+                    data.extend_from_slice(&(encoded.len() as u32).to_le_bytes());
+                    data.extend_from_slice(&encoded);
+                }
             }
         }
 
@@ -652,6 +669,21 @@ impl HeapTuple {
                     let b = bytes[cursor..cursor + len].to_vec();
                     cursor += len;
                     Datum::Bytea(b)
+                }
+                AttrType::Numeric => {
+                    ensure_bytes(bytes, cursor, 4)?;
+                    let len =
+                        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                    cursor += 4;
+                    ensure_bytes(bytes, cursor, len)?;
+                    let n = Numeric::decode(&bytes[cursor..cursor + len]).map_err(|_| {
+                        TupleError::Truncated {
+                            expected: cursor + len,
+                            actual: bytes.len(),
+                        }
+                    })?;
+                    cursor += len;
+                    Datum::Numeric(n)
                 }
             };
 

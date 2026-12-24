@@ -1,11 +1,13 @@
 //! PostgreSQL-style disk manager, relation file layout, slotted pages, and heap tuples.
 
 pub mod disk_manager;
+pub mod numeric;
 pub mod page;
 pub mod relfile;
 pub mod tuple;
 
 pub use disk_manager::{DiskManager, DEFAULT_RELSEG_SIZE};
+pub use numeric::{Numeric, NumericError, NumericSign, DEC_DIGITS, NBASE, NUMERIC_DSCALE_MAX};
 pub use page::{
     ItemFlags, ItemId, ItemPointer, OffsetNumber, Page, PageError, PageHeader, BLCKSZ,
     ITEM_ID_SIZE, MAX_TUPLE_SIZE, PAGE_HEADER_SIZE, PG_PAGE_LAYOUT_VERSION,
