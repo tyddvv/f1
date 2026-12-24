@@ -4,6 +4,7 @@ pub mod disk_manager;
 pub mod numeric;
 pub mod page;
 pub mod relfile;
+pub mod toast;
 pub mod tuple;
 
 pub use disk_manager::{DiskManager, DEFAULT_RELSEG_SIZE};
@@ -16,9 +17,14 @@ pub use relfile::{
     BlockNumber, ForkNumber, Oid, RelFileLocator, SegmentNumber, DEFAULT_TABLESPACE_OID,
     GLOBAL_TABLESPACE_OID, TEMPLATE1_DB_OID,
 };
+pub use toast::{
+    should_toast, ToastChunk, ToastCompression, ToastError, ToastPointer, ToastTable,
+    TOAST_MAX_CHUNK_SIZE, TOAST_POINTER_SIZE, TOAST_TUPLE_THRESHOLD,
+};
 pub use tuple::{
     align_up, compute_t_hoff, null_bitmap_size, AttrType, ColumnDef, CommandId, Datum, HeapTuple,
-    HeapTupleHeader, TransactionId, TupleError, HEAP_HASNULL, HEAP_HASVARWIDTH, HEAP_HOT_UPDATED,
-    HEAP_NATTS_MASK, HEAP_ONLY_TUPLE, HEAP_TUPLE_HEADER_FIXED_SIZE, HEAP_XMAX_COMMITTED,
-    HEAP_XMAX_INVALID, HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID, MAXALIGN, MAX_TUPLE_ATTRIBUTES,
+    HeapTupleHeader, TransactionId, TupleError, HEAP_HASEXTERNAL, HEAP_HASNULL, HEAP_HASVARWIDTH,
+    HEAP_HOT_UPDATED, HEAP_NATTS_MASK, HEAP_ONLY_TUPLE, HEAP_TUPLE_HEADER_FIXED_SIZE,
+    HEAP_XMAX_COMMITTED, HEAP_XMAX_INVALID, HEAP_XMIN_COMMITTED, HEAP_XMIN_INVALID, MAXALIGN,
+    MAX_TUPLE_ATTRIBUTES,
 };

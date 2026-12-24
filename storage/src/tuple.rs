@@ -46,6 +46,9 @@ pub const HEAP_HASNULL: u16 = 0x0001;
 /// `t_infomask` flag: tuple contains at least one variable-length attribute.
 pub const HEAP_HASVARWIDTH: u16 = 0x0002;
 
+/// `t_infomask` flag: tuple contains at least one out-of-line TOAST pointer.
+pub const HEAP_HASEXTERNAL: u16 = 0x0004;
+
 /// `t_infomask` flag: `t_xmin` is known committed.
 pub const HEAP_XMIN_COMMITTED: u16 = 0x0100;
 
