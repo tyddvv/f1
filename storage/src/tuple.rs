@@ -131,19 +131,31 @@ impl fmt::Display for TupleError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             TupleError::Truncated { expected, actual } => {
-                write!(f, "tuple truncated: expected at least {expected} bytes, got {actual}")
+                write!(
+                    f,
+                    "tuple truncated: expected at least {expected} bytes, got {actual}"
+                )
             }
             TupleError::AttributeCountMismatch { expected, actual } => {
-                write!(f, "attribute count mismatch: expected {expected}, got {actual}")
+                write!(
+                    f,
+                    "attribute count mismatch: expected {expected}, got {actual}"
+                )
             }
             TupleError::TooManyAttributes(n) => {
-                write!(f, "too many tuple attributes: {n} (max {MAX_TUPLE_ATTRIBUTES})")
+                write!(
+                    f,
+                    "too many tuple attributes: {n} (max {MAX_TUPLE_ATTRIBUTES})"
+                )
             }
             TupleError::TypeMismatch {
                 column,
                 expected,
                 actual,
-            } => write!(f, "type mismatch at column {column}: expected {expected}, got {actual}"),
+            } => write!(
+                f,
+                "type mismatch at column {column}: expected {expected}, got {actual}"
+            ),
             TupleError::NullNotAllowed { column } => {
                 write!(f, "NULL value not allowed for NOT NULL column {column}")
             }
@@ -179,6 +191,7 @@ pub struct HeapTupleHeader {
 
 impl HeapTupleHeader {
     /// Constructs a new header for a freshly inserted tuple.
+    #[allow(clippy::similar_names)]
     pub fn new(
         t_xmin: TransactionId,
         t_cid: CommandId,
@@ -474,6 +487,7 @@ impl HeapTuple {
     ///   consume zero bytes in the data area.
     /// - Variable-length (`Text`, `Bytea`) attributes set `HEAP_HASVARWIDTH` and
     ///   are prefixed with a 4-byte little-endian byte length.
+    #[allow(clippy::similar_names)]
     pub fn form(
         t_xmin: TransactionId,
         t_cid: CommandId,
@@ -559,7 +573,10 @@ impl HeapTuple {
 
     /// Decodes raw tuple bytes into `(HeapTupleHeader, Vec<Datum>)` using `schema`
     /// (mirrors `heap_deform_tuple`).
-    pub fn deform(bytes: &[u8], schema: &[ColumnDef]) -> Result<(HeapTupleHeader, Vec<Datum>), TupleError> {
+    pub fn deform(
+        bytes: &[u8],
+        schema: &[ColumnDef],
+    ) -> Result<(HeapTupleHeader, Vec<Datum>), TupleError> {
         let header = HeapTupleHeader::decode(bytes)?;
         if header.natts() != schema.len() {
             return Err(TupleError::AttributeCountMismatch {
@@ -618,7 +635,8 @@ impl HeapTuple {
                 }
                 AttrType::Text => {
                     ensure_bytes(bytes, cursor, 4)?;
-                    let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                    let len =
+                        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
                     cursor += 4;
                     ensure_bytes(bytes, cursor, len)?;
                     let s = String::from_utf8_lossy(&bytes[cursor..cursor + len]).into_owned();
@@ -627,7 +645,8 @@ impl HeapTuple {
                 }
                 AttrType::Bytea => {
                     ensure_bytes(bytes, cursor, 4)?;
-                    let len = u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
+                    let len =
+                        u32::from_le_bytes(bytes[cursor..cursor + 4].try_into().unwrap()) as usize;
                     cursor += 4;
                     ensure_bytes(bytes, cursor, len)?;
                     let b = bytes[cursor..cursor + len].to_vec();
