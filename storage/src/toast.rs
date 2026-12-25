@@ -379,7 +379,7 @@ fn rle_decompress(input: &[u8]) -> Result<Vec<u8>, ToastError> {
         });
     }
     let mut out = Vec::new();
-    for pair in input.chunks_exact(2) {
+    for pair in input.as_chunks::<2>().0 {
         let count = pair[0] as usize;
         let byte = pair[1];
         out.resize(out.len() + count, byte);
