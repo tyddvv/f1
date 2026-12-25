@@ -118,7 +118,10 @@ fn access_strategy_sizing_and_normal_returns_none() {
     // BulkWrite defaults to 16 MiB (2048 frames), clamped to pool_size / 8.
     let bulk_read = BufferAccessStrategy::new(BufferAccessStrategyType::BulkRead, 1024).unwrap();
     assert_eq!(bulk_read.ring_size(), 32);
-    assert_eq!(bulk_read.strategy_type(), BufferAccessStrategyType::BulkRead);
+    assert_eq!(
+        bulk_read.strategy_type(),
+        BufferAccessStrategyType::BulkRead
+    );
 
     let vacuum = BufferAccessStrategy::new(BufferAccessStrategyType::Vacuum, 1024).unwrap();
     assert_eq!(vacuum.ring_size(), 32);
@@ -151,8 +154,7 @@ fn bulk_read_ring_prevents_sequential_flooding() {
     assert_eq!(descs[2].usage_count(), 2);
 
     // A sequential scan uses a 2-slot BulkRead ring.
-    let mut ring =
-        BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
+    let mut ring = BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
 
     // First 2 allocations pull from freelist (frames 3 and 4) and populate the ring.
     let f0 = strategy
@@ -192,8 +194,7 @@ fn bulk_read_ring_prevents_sequential_flooding() {
 fn hot_or_pinned_ring_slot_is_preserved_and_replaced() {
     let descs: Vec<BufferDesc> = (0..4).map(BufferDesc::new).collect();
     let strategy = StrategyControl::new(4);
-    let mut ring =
-        BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
+    let mut ring = BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
 
     // Fill ring with frames 0 and 1.
     let b0 = strategy
@@ -240,8 +241,7 @@ fn hot_or_pinned_ring_slot_is_preserved_and_replaced() {
 fn reject_buffer_drops_dirty_slot_only_for_bulk_read() {
     let descs: Vec<BufferDesc> = (0..3).map(BufferDesc::new).collect();
     let strategy = StrategyControl::new(3);
-    let mut ring =
-        BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
+    let mut ring = BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
 
     // Populate ring with frames 0 and 1.
     let b0 = strategy

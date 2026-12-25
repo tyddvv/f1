@@ -72,7 +72,10 @@ fn read_extend_modify_flush_and_cache_hit() {
     bpm.flush_all().unwrap();
     assert!(!bpm.descs()[b0].is_dirty());
 
-    let disk_p0 = bpm.disk_manager().read_page(rel, ForkNumber::Main, 0).unwrap();
+    let disk_p0 = bpm
+        .disk_manager()
+        .read_page(rel, ForkNumber::Main, 0)
+        .unwrap();
     assert_eq!(disk_p0.get_item(2), Some(b"updated".as_slice()));
     assert!(disk_p0.verify_checksum());
 
@@ -161,8 +164,7 @@ fn bulk_read_ring_protects_hot_pages_on_disk_scan() {
     assert_eq!(bpm.descs()[hot1_frame].usage_count(), 3);
 
     // Run a sequential scan over blocks 2..14 using a 2-slot BulkRead ring.
-    let mut ring =
-        BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
+    let mut ring = BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
     for blk in 2..14u32 {
         let tag = BufferTag::new(rel, ForkNumber::Main, blk);
         let buf_id = bpm.read_buffer_with_strategy(tag, Some(&mut ring)).unwrap();
@@ -187,8 +189,7 @@ fn bulk_read_rejects_dirty_ring_frame_without_flushing() {
     let dir = temp_pg_data("reject_dirty");
     let (dm, rel) = setup_relation(&dir, 4);
     let bpm = BufferPoolManager::new(dm, 4);
-    let mut ring =
-        BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
+    let mut ring = BufferAccessStrategy::with_size(BufferAccessStrategyType::BulkRead, 2).unwrap();
 
     // Load blocks 0 and 1 into the 2-slot BulkRead ring.
     let t0 = BufferTag::new(rel, ForkNumber::Main, 0);
@@ -211,7 +212,10 @@ fn bulk_read_rejects_dirty_ring_frame_without_flushing() {
     // Block 0 is still dirty in memory and was NOT synchronously flushed to disk.
     assert!(bpm.descs()[b0].is_dirty());
     assert_eq!(bpm.buf_table().lookup_tag(&t0), Some(b0));
-    let disk_p0 = bpm.disk_manager().read_page(rel, ForkNumber::Main, 0).unwrap();
+    let disk_p0 = bpm
+        .disk_manager()
+        .read_page(rel, ForkNumber::Main, 0)
+        .unwrap();
     assert_eq!(disk_p0.item_count(), 1);
 
     let _ = fs::remove_dir_all(&dir);
