@@ -175,6 +175,34 @@ impl BufferDesc {
         }
     }
 
+    /// Attempts to reclaim a frame from a [`crate::freelist::BufferAccessStrategy`]
+    /// ring buffer by atomically incrementing `refcount` from `0` to `1` if and
+    /// only if `refcount == 0` and `usage_count <= 1`.
+    ///
+    /// Mirrors the eligibility check in PostgreSQL's `GetBufferFromRing()`:
+    /// if another backend accessed the page enough to raise `usage_count` above
+    /// `1`, the page is considered hot and must not be evicted by the ring.
+    pub fn try_pin_from_ring(&self) -> bool {
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            let refcount = current & BUF_REFCOUNT_MASK;
+            let usage = (current & BUF_USAGECOUNT_MASK) >> BUF_USAGECOUNT_SHIFT;
+            if refcount != 0 || usage > 1 {
+                return false;
+            }
+            let next = current + 1;
+            match self.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return true,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// If unpinned and `usage_count > 0`, decrements `usage_count` by 1.
     ///
     /// Returns `true` if `usage_count` was decremented, `false` otherwise.

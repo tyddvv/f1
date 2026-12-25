@@ -10,8 +10,8 @@
 //!   indexed by `BufferId`.
 //! - [`desc`] — `BufferDesc` per-frame metadata with packed atomic `state`
 //!   (`refcount`, `usage_count`, `BM_DIRTY`, `BM_VALID`, `BM_TAG_VALID`).
-//! - [`freelist`] — `StrategyControl` freelist and clock-sweep eviction
-//!   (`freelist.c`).
+//! - [`freelist`] — `StrategyControl` freelist, clock-sweep eviction, and
+//!   [`BufferAccessStrategy`] ring buffers (`freelist.c`).
 
 pub mod blocks;
 pub mod desc;
@@ -27,7 +27,7 @@ pub use desc::{
     BM_PERMANENT, BM_TAG_VALID, BM_VALID, BUF_REFCOUNT_MASK, BUF_USAGECOUNT_MASK,
     BUF_USAGECOUNT_ONE, BUF_USAGECOUNT_SHIFT,
 };
-pub use freelist::StrategyControl;
+pub use freelist::{BufferAccessStrategy, BufferAccessStrategyType, StrategyControl};
 pub use table::BufTable;
 pub use tag::{BufferId, BufferTag, NUM_BUFFER_PARTITIONS};
 
