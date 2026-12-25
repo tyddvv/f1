@@ -227,6 +227,29 @@ impl BufferDesc {
         }
     }
 
+    /// Sets `usage_count` to `1` if it is currently `0` (mirrors PostgreSQL's
+    /// initial `usage_count = 1` when a freshly loaded page is placed into a
+    /// buffer frame by `BufferAlloc`).
+    pub fn ensure_min_usage_count(&self) {
+        let mut current = self.state.load(Ordering::Acquire);
+        loop {
+            let usage = (current & BUF_USAGECOUNT_MASK) >> BUF_USAGECOUNT_SHIFT;
+            if usage >= 1 {
+                return;
+            }
+            let next = current + BUF_USAGECOUNT_ONE;
+            match self.state.compare_exchange_weak(
+                current,
+                next,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
+                Ok(_) => return,
+                Err(actual) => current = actual,
+            }
+        }
+    }
+
     /// Returns `true` if `BM_DIRTY` is set.
     pub fn is_dirty(&self) -> bool {
         (self.raw_state() & BM_DIRTY) != 0
