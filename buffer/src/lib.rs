@@ -1,25 +1,27 @@
 //! Buffer pool manager (Layer 4).
 //!
 //! Sits directly above [`disk_manager`] and caches fixed-size 8 KiB pages in
-//! memory. Future work: frame table, pin/unpin reference counting, dirty-page
-//! tracking, and eviction policies (Clock / LRU-K).
+//! memory. Mirrors PostgreSQL's `src/backend/storage/buffer/`:
+//! - [`tag`] — `BufferTag` (`RelFileLocator`, `ForkNumber`, `BlockNumber`) and
+//!   partitioned hashing (`BufTableHashCode` / `BufTableHashPartition`).
+//! - [`table`] — partitioned `BufTable` (`buf_table.c`) mapping `BufferTag` ->
+//!   `BufferId` under 128 independent partition locks.
 
-use disk_manager::{BlockNumber, DiskManager, ForkNumber, RelFileLocator};
+pub mod table;
+pub mod tag;
 
-/// Unique identifier for a cached page across all relations and forks.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct PageTag {
-    /// Physical relation identifier.
-    pub locator: RelFileLocator,
-    /// Relation fork (`Main`, `Fsm`, `Vm`, `Init`).
-    pub fork: ForkNumber,
-    /// Zero-based block number within the fork.
-    pub block: BlockNumber,
-}
+use disk_manager::DiskManager;
+
+pub use table::BufTable;
+pub use tag::{BufferId, BufferTag, NUM_BUFFER_PARTITIONS};
+
+/// Backwards-compatible alias for [`BufferTag`].
+pub type PageTag = BufferTag;
 
 /// Manages an in-memory cache of pages backed by a [`DiskManager`].
 pub struct BufferPoolManager {
     disk_manager: DiskManager,
+    buf_table: BufTable,
     capacity: usize,
 }
 
@@ -28,6 +30,7 @@ impl BufferPoolManager {
     pub fn new(disk_manager: DiskManager, capacity: usize) -> Self {
         Self {
             disk_manager,
+            buf_table: BufTable::new(capacity),
             capacity,
         }
     }
@@ -40,5 +43,10 @@ impl BufferPoolManager {
     /// Returns a reference to the underlying [`DiskManager`].
     pub fn disk_manager(&self) -> &DiskManager {
         &self.disk_manager
+    }
+
+    /// Returns a reference to the partitioned page lookup table ([`BufTable`]).
+    pub fn buf_table(&self) -> &BufTable {
+        &self.buf_table
     }
 }
