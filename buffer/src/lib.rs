@@ -6,12 +6,16 @@
 //!   partitioned hashing (`BufTableHashCode` / `BufTableHashPartition`).
 //! - [`table`] — partitioned `BufTable` (`buf_table.c`) mapping `BufferTag` ->
 //!   `BufferId` under 128 independent partition locks.
+//! - [`blocks`] — `BufferBlocks` array holding `N` fixed-size 8 KiB page frames
+//!   indexed by `BufferId`.
 
+pub mod blocks;
 pub mod table;
 pub mod tag;
 
 use disk_manager::DiskManager;
 
+pub use blocks::BufferBlocks;
 pub use table::BufTable;
 pub use tag::{BufferId, BufferTag, NUM_BUFFER_PARTITIONS};
 
@@ -22,6 +26,7 @@ pub type PageTag = BufferTag;
 pub struct BufferPoolManager {
     disk_manager: DiskManager,
     buf_table: BufTable,
+    blocks: BufferBlocks,
     capacity: usize,
 }
 
@@ -31,6 +36,7 @@ impl BufferPoolManager {
         Self {
             disk_manager,
             buf_table: BufTable::new(capacity),
+            blocks: BufferBlocks::new(capacity),
             capacity,
         }
     }
@@ -48,5 +54,10 @@ impl BufferPoolManager {
     /// Returns a reference to the partitioned page lookup table ([`BufTable`]).
     pub fn buf_table(&self) -> &BufTable {
         &self.buf_table
+    }
+
+    /// Returns a reference to the underlying 8 KiB frame array ([`BufferBlocks`]).
+    pub fn blocks(&self) -> &BufferBlocks {
+        &self.blocks
     }
 }
