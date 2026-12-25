@@ -49,7 +49,7 @@ fn foo_table_no_nulls_exact_alignment_and_roundtrip() {
     assert!(!tuple.header.has_nulls());
     assert!(!tuple.header.has_varwidth());
     assert_eq!(tuple.header.t_hoff, 24);
-    assert!(tuple.header.t_bits.is_empty());
+    assert_eq!(tuple.header.t_bits, Vec::<u8>::new());
 
     // Header (24) + a(4) + b(4) + c(4) + pad(4 for Float8 align 8) + d(8) + e(4) = 52 bytes
     assert_eq!(tuple.len(), 52);

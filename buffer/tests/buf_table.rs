@@ -22,7 +22,7 @@ fn buffer_tag_hash_and_partition_are_deterministic() {
 fn buf_table_insert_lookup_delete_and_collision() {
     let table = BufTable::new(256);
     assert_eq!(table.num_partitions(), NUM_BUFFER_PARTITIONS);
-    assert!(table.is_empty());
+    assert_eq!(table.len(), 0);
 
     let rel = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, 6783);
     let tag = BufferTag::new(rel, ForkNumber::Main, 42);
@@ -42,7 +42,7 @@ fn buf_table_insert_lookup_delete_and_collision() {
     assert_eq!(table.delete(&tag, hash), Some(7));
     assert_eq!(table.lookup(&tag, hash), None);
     assert_eq!(table.delete(&tag, hash), None);
-    assert!(table.is_empty());
+    assert_eq!(table.len(), 0);
 }
 
 #[test]
