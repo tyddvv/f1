@@ -9,7 +9,11 @@
 //! - `segment_block  = block_number % relseg_size`
 //! - `byte_offset    = segment_block * BLCKSZ`
 
-use crate::page::{ItemPointer, Page, PageError, BLCKSZ};
+use crate::fsm::{
+    fsm_space_avail_to_cat, fsm_space_needed_to_cat, get_page_with_free_space,
+    record_page_with_free_space,
+};
+use crate::page::{ItemPointer, Page, PageError, BLCKSZ, ITEM_ID_SIZE, MAX_TUPLE_SIZE};
 use crate::relfile::{BlockNumber, ForkNumber, RelFileLocator, SegmentNumber};
 use std::cell::RefCell;
 use std::collections::HashMap;
@@ -185,19 +189,31 @@ impl DiskManager {
         self.write_page(locator, fork, block_num, page)
     }
 
-    /// Inserts a tuple into the relation fork, extending a new page if the last
-    /// page doesn't have enough free space. Returns the tuple's physical `ItemPointer`.
+    /// Inserts a tuple into the relation fork, consulting and updating the Free
+    /// Space Map (`_fsm`) for `ForkNumber::Main` before extending a new page.
+    /// Returns the tuple's physical `ItemPointer`.
     pub fn insert_tuple(
         &self,
         locator: RelFileLocator,
         fork: ForkNumber,
         tuple: &[u8],
     ) -> io::Result<ItemPointer> {
+        if tuple.len() > MAX_TUPLE_SIZE {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                PageError::TupleTooLarge(tuple.len()),
+            ));
+        }
+
         if !self.exists(locator, fork) {
             self.create_relation(locator, fork)?;
         }
 
         let num_blocks = self.nblocks(locator, fork)?;
+
+        if fork == ForkNumber::Main {
+            return self.insert_tuple_with_fsm(locator, tuple, num_blocks);
+        }
 
         if num_blocks > 0 {
             let last_block = num_blocks - 1;
@@ -226,6 +242,89 @@ impl DiskManager {
             .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
         new_page.set_checksum();
         self.extend_page(locator, fork, num_blocks, &new_page)?;
+
+        Ok(ItemPointer {
+            block: num_blocks,
+            offset,
+        })
+    }
+
+    fn insert_tuple_with_fsm(
+        &self,
+        locator: RelFileLocator,
+        tuple: &[u8],
+        num_blocks: u32,
+    ) -> io::Result<ItemPointer> {
+        let needed = tuple.len() + ITEM_ID_SIZE;
+        let needed_cat = fsm_space_needed_to_cat(needed);
+
+        // 1. Consult `_fsm` for an existing page with enough room.
+        //    If the FSM entry is stale, correct it and retry.
+        while let Some(target_block) = get_page_with_free_space(self, locator, needed)? {
+            if target_block >= num_blocks {
+                record_page_with_free_space(self, locator, target_block, 0)?;
+                continue;
+            }
+
+            let mut page = self.read_page(locator, ForkNumber::Main, target_block)?;
+            match page.add_item(tuple) {
+                Ok(offset) => {
+                    page.set_checksum();
+                    self.write_page(locator, ForkNumber::Main, target_block, &page)?;
+                    record_page_with_free_space(self, locator, target_block, page.free_space())?;
+                    return Ok(ItemPointer {
+                        block: target_block,
+                        offset,
+                    });
+                }
+                Err(PageError::NotEnoughSpace { .. }) => {
+                    let actual_free = page.free_space();
+                    record_page_with_free_space(self, locator, target_block, actual_free)?;
+                    // Guard against the 8-byte edge (8161..=8168) where both
+                    // avail and needed quantize to category 255.
+                    if fsm_space_avail_to_cat(actual_free) >= needed_cat {
+                        break;
+                    }
+                }
+                Err(err) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, err));
+                }
+            }
+        }
+
+        // 2. Fallback for relations with pre-existing blocks written directly
+        //    via `extend_page` before `_fsm` was initialized.
+        if num_blocks > 0 && !self.exists(locator, ForkNumber::Fsm) {
+            let last_block = num_blocks - 1;
+            let mut page = self.read_page(locator, ForkNumber::Main, last_block)?;
+            match page.add_item(tuple) {
+                Ok(offset) => {
+                    page.set_checksum();
+                    self.write_page(locator, ForkNumber::Main, last_block, &page)?;
+                    record_page_with_free_space(self, locator, last_block, page.free_space())?;
+                    return Ok(ItemPointer {
+                        block: last_block,
+                        offset,
+                    });
+                }
+                Err(PageError::NotEnoughSpace { .. }) => {
+                    record_page_with_free_space(self, locator, last_block, page.free_space())?;
+                }
+                Err(err) => {
+                    return Err(io::Error::new(io::ErrorKind::InvalidInput, err));
+                }
+            }
+        }
+
+        // 3. No existing page can hold the tuple: extend by one new page and
+        //    record its remaining free space in `_fsm`.
+        let mut new_page = Page::new();
+        let offset = new_page
+            .add_item(tuple)
+            .map_err(|err| io::Error::new(io::ErrorKind::InvalidInput, err))?;
+        new_page.set_checksum();
+        self.extend_page(locator, ForkNumber::Main, num_blocks, &new_page)?;
+        record_page_with_free_space(self, locator, num_blocks, new_page.free_space())?;
 
         Ok(ItemPointer {
             block: num_blocks,

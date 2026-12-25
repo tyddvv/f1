@@ -51,7 +51,8 @@ $PGDATA/
 - `src/tuple.rs` — `HeapTupleHeaderData` (23 B fixed + optional `t_bits` null bitmap + `MAXALIGN = 8` padding) and aligned tuple data (`HeapTuple::form` / `deform`, `AttrType`, `Datum`).
 - `src/numeric.rs` — exact arbitrary-precision `NUMERIC` / `DECIMAL` using PostgreSQL's base-10000 digit array (varlena, `0.1 + 0.2 == 0.3`).
 - `src/toast.rs` — TOAST out-of-line chunk storage (`> 2 KiB` threshold, 18 B `ToastPointer`, optional RLE compression).
-- `src/disk_manager.rs` — segmented file I/O (`md.c` equivalent) with open FD caching.
+- `src/disk_manager.rs` — segmented file I/O (`md.c` equivalent) with open FD caching and FSM-backed `insert_tuple`.
+- `src/fsm.rs` — PostgreSQL-style Free Space Map (`_fsm` fork) using 8 KiB binary max-tree pages (32-byte quantized categories, 4,069 heap pages per FSM page).
 - `src/main.rs` — demo binary creating sample files under `storage/pg_data/`.
 
 ## Running

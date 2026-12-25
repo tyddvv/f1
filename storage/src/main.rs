@@ -1,6 +1,9 @@
 //! Demo binary illustrating PostgreSQL relation files, slotted pages, and segment rollover.
 
-use disk_manager::{DiskManager, ForkNumber, Page, RelFileLocator, BLCKSZ, TEMPLATE1_DB_OID};
+use disk_manager::{
+    get_recorded_free_space, DiskManager, ForkNumber, Page, RelFileLocator, BLCKSZ,
+    TEMPLATE1_DB_OID,
+};
 use std::path::PathBuf;
 
 fn main() -> std::io::Result<()> {
@@ -15,10 +18,12 @@ fn main() -> std::io::Result<()> {
     dm.create_relation(rel_6783, ForkNumber::Main)?;
     dm.create_relation(rel_6783, ForkNumber::Fsm)?;
 
-    // Reset relation 6783 cleanly if demo is re-run.
-    if dm.nblocks(rel_6783, ForkNumber::Main)? > 0 {
+    // Reset relation 6783 (main + _fsm) cleanly if demo is re-run.
+    if dm.nblocks(rel_6783, ForkNumber::Main)? > 0 || dm.nblocks(rel_6783, ForkNumber::Fsm)? > 0 {
         dm.unlink(rel_6783, ForkNumber::Main)?;
+        dm.unlink(rel_6783, ForkNumber::Fsm)?;
         dm.create_relation(rel_6783, ForkNumber::Main)?;
+        dm.create_relation(rel_6783, ForkNumber::Fsm)?;
     }
 
     // Insert several small tuples into page 0 of base/1/6783.
@@ -34,10 +39,20 @@ fn main() -> std::io::Result<()> {
         ctids.push(ctid);
     }
 
-    // Insert a large tuple (~5 KiB) to force allocation of page 1.
+    // Insert a large tuple (~5 KiB): fits on page 0? No, wait — page 0 has >7.9 KiB free,
+    // so insert two 5 KiB tuples: first on page 0, second spills to page 1.
+    // Then a small tuple is routed back to page 0 via `_fsm`!
     let large_tuple = vec![b'X'; 5000];
-    let large_ctid = dm.insert_tuple(rel_6783, ForkNumber::Main, &large_tuple)?;
+    let large_ctid_1 = dm.insert_tuple(rel_6783, ForkNumber::Main, &large_tuple)?;
+    let large_ctid_2 = dm.insert_tuple(rel_6783, ForkNumber::Main, &large_tuple)?;
+    let fsm_reused_ctid = dm.insert_tuple(
+        rel_6783,
+        ForkNumber::Main,
+        b"tuple:id=4,name=diana,routed_by=fsm",
+    )?;
+    ctids.push(fsm_reused_ctid);
     dm.sync(rel_6783, ForkNumber::Main)?;
+    dm.sync(rel_6783, ForkNumber::Fsm)?;
 
     println!("=== Relation base/1/6783 ===");
     println!(
@@ -47,9 +62,10 @@ fn main() -> std::io::Result<()> {
             .display()
     );
     println!(
-        "Blocks: {} ({} bytes each)",
+        "Blocks: {} ({} bytes each), FSM blocks: {}",
         dm.nblocks(rel_6783, ForkNumber::Main)?,
-        BLCKSZ
+        BLCKSZ,
+        dm.nblocks(rel_6783, ForkNumber::Fsm)?
     );
     for ctid in &ctids {
         let bytes = dm.read_tuple(rel_6783, ForkNumber::Main, *ctid)?.unwrap();
@@ -57,18 +73,24 @@ fn main() -> std::io::Result<()> {
     }
     println!(
         "  ctid {} -> <{} bytes of 'X'>",
-        large_ctid,
+        large_ctid_1,
+        large_tuple.len()
+    );
+    println!(
+        "  ctid {} -> <{} bytes of 'X'>",
+        large_ctid_2,
         large_tuple.len()
     );
 
     let page0 = dm.read_page(rel_6783, ForkNumber::Main, 0)?;
     let hdr0 = page0.header();
     println!(
-        "Page 0 header: pd_lower={}, pd_upper={}, pd_special={}, free_space={}, checksum_ok={}",
+        "Page 0 header: pd_lower={}, pd_upper={}, pd_special={}, free_space={}, fsm_recorded={}, checksum_ok={}",
         hdr0.pd_lower,
         hdr0.pd_upper,
         hdr0.pd_special,
         page0.free_space(),
+        get_recorded_free_space(&dm, rel_6783, 0)?,
         page0.verify_checksum()
     );
 
