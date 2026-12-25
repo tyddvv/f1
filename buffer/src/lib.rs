@@ -12,10 +12,16 @@
 //!   (`refcount`, `usage_count`, `BM_DIRTY`, `BM_VALID`, `BM_TAG_VALID`).
 //! - [`freelist`] — `StrategyControl` freelist, clock-sweep eviction, and
 //!   [`BufferAccessStrategy`] ring buffers (`freelist.c`).
+//! - [`syncscan`] — `SyncScanTable` and `SyncSeqScan` for synchronized
+//!   sequential scan sharing (`syncscan.c`).
+//! - [`prefetch`] — `AsyncIoEngine` background worker I/O and `ReadStream`
+//!   lookahead prefetching (`read_stream.c` / `aio`).
 
 pub mod blocks;
 pub mod desc;
 pub mod freelist;
+pub mod prefetch;
+pub mod syncscan;
 pub mod table;
 pub mod tag;
 
@@ -30,6 +36,10 @@ pub use desc::{
     BUF_USAGECOUNT_ONE, BUF_USAGECOUNT_SHIFT,
 };
 pub use freelist::{BufferAccessStrategy, BufferAccessStrategyType, StrategyControl};
+pub use prefetch::{
+    AsyncIoEngine, IoHandle, IoMethod, ReadStream, DEFAULT_IO_WORKERS, DEFAULT_PREFETCH_LOOKAHEAD,
+};
+pub use syncscan::{SyncScanTable, SyncSeqScan, SYNC_SCAN_NELEM, SYNC_SCAN_REPORT_INTERVAL};
 pub use table::BufTable;
 pub use tag::{BufferId, BufferTag, NUM_BUFFER_PARTITIONS};
 
@@ -79,6 +89,7 @@ pub struct BufferPoolManager {
     blocks: BufferBlocks,
     descs: Vec<BufferDesc>,
     strategy: StrategyControl,
+    sync_scan: SyncScanTable,
     capacity: usize,
 }
 
@@ -92,6 +103,7 @@ impl BufferPoolManager {
             blocks: BufferBlocks::new(capacity),
             descs,
             strategy: StrategyControl::new(capacity),
+            sync_scan: SyncScanTable::new(),
             capacity,
         }
     }
@@ -124,6 +136,47 @@ impl BufferPoolManager {
     /// Returns a reference to the clock-sweep replacement controller ([`StrategyControl`]).
     pub fn strategy(&self) -> &StrategyControl {
         &self.strategy
+    }
+
+    /// Returns a reference to the synchronized scan table ([`SyncScanTable`]).
+    pub fn sync_scan(&self) -> &SyncScanTable {
+        &self.sync_scan
+    }
+
+    /// Starts a synchronized sequential scan over all blocks of `(locator, fork)`.
+    ///
+    /// Joins any in-progress scan's current block position so concurrent scans
+    /// share pages in the buffer pool instead of reading from block `0`.
+    pub fn start_sync_scan(
+        &self,
+        locator: RelFileLocator,
+        fork: ForkNumber,
+    ) -> Result<SyncSeqScan<'_>, BufferError> {
+        let nblocks = self.disk_manager.nblocks(locator, fork)?;
+        Ok(SyncSeqScan::new(&self.sync_scan, locator, fork, nblocks))
+    }
+
+    /// Installs a page that was already read asynchronously by [`AsyncIoEngine`]
+    /// into a pinned buffer frame.
+    ///
+    /// If `tag` entered [`BufTable`] while the asynchronous read was in flight,
+    /// returns the already-cached frame pinned instead of duplicating it.
+    pub fn install_prefetched_page(
+        &self,
+        tag: BufferTag,
+        page: Page,
+        strategy: Option<&mut BufferAccessStrategy>,
+    ) -> Result<BufferId, BufferError> {
+        let hash = tag.hash_code();
+        if let Some(buf_id) = self.buf_table.lookup(&tag, hash) {
+            self.descs[buf_id].pin();
+            return Ok(buf_id);
+        }
+
+        let victim = self.claim_victim_for_miss(strategy)?;
+        self.evict_if_occupied(victim)?;
+        self.install_page(victim, tag, hash, page);
+        Ok(victim)
     }
 
     /// Fetches and pins the page identified by `tag` using normal clock-sweep
