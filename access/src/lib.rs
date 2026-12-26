@@ -3,11 +3,13 @@
 //! Translates logical table and index operations into page-level requests
 //! against the [`buffer`] crate.
 
+pub mod btree;
 pub mod hash;
 
 use buffer::BufferPoolManager;
 use disk_manager::RelFileLocator;
 
+pub use btree::{BTPageOpaque, BTreeError, BTreeIndex, BTreeMetaData, CompositeKey};
 pub use hash::{
     DsHash, DynaHash, HashIndex, HashIndexError, HashJoinStats, HashMetaData, HashPageOpaque,
     HybridHashJoin, JoinMatch, SimpleHash,
