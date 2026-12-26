@@ -1,10 +1,17 @@
-//! Access methods (heap scans, index lookups, tuple mutations).
+//! Access methods (heap scans, index lookups, tuple mutations, hash tables).
 //!
 //! Translates logical table and index operations into page-level requests
 //! against the [`buffer`] crate.
 
+pub mod hash;
+
 use buffer::BufferPoolManager;
 use disk_manager::RelFileLocator;
+
+pub use hash::{
+    DsHash, DynaHash, HashIndex, HashIndexError, HashJoinStats, HashMetaData, HashPageOpaque,
+    HybridHashJoin, JoinMatch, SimpleHash,
+};
 
 /// Descriptor for a heap relation accessed via sequential or TID scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
