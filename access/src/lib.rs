@@ -3,12 +3,19 @@
 //! Translates logical table and index operations into page-level requests
 //! against the [`buffer`] crate.
 
+pub mod bitmap;
 pub mod btree;
 pub mod hash;
 
-use buffer::BufferPoolManager;
+use buffer::{AsyncIoEngine, BufferPoolManager};
 use disk_manager::RelFileLocator;
 
+pub use bitmap::{
+    bitmap_index_scan_btree_eq, bitmap_index_scan_btree_range, bitmap_index_scan_hash_eq,
+    BitmapHeapScan, BitmapHeapTuple, BitmapScanError, BitmapScanStats, TBMIterateResult,
+    TBMIterator, TIDBitmap, DEFAULT_WORK_MEM, EXACT_PAGE_BYTES, LOSSY_CHUNK_BYTES,
+    MAX_OFFSETS_PER_PAGE, PAGES_PER_CHUNK,
+};
 pub use btree::{BTPageOpaque, BTreeError, BTreeIndex, BTreeMetaData, CompositeKey};
 pub use hash::{
     DsHash, DynaHash, HashIndex, HashIndexError, HashJoinStats, HashMetaData, HashPageOpaque,
@@ -24,7 +31,6 @@ pub struct HeapRelation {
 
 /// Entry point for table access operations backed by a [`BufferPoolManager`].
 pub struct TableAccessMethod<'a> {
-    #[allow(dead_code)]
     buffer_pool: &'a BufferPoolManager,
 }
 
@@ -32,5 +38,26 @@ impl<'a> TableAccessMethod<'a> {
     /// Creates a new table access method handle bound to `buffer_pool`.
     pub fn new(buffer_pool: &'a BufferPoolManager) -> Self {
         Self { buffer_pool }
+    }
+
+    /// Starts a synchronous [`BitmapHeapScan`] over `relation` driven by `bitmap`.
+    pub fn bitmap_heap_scan(
+        &self,
+        relation: HeapRelation,
+        bitmap: &TIDBitmap,
+    ) -> BitmapHeapScan<'a> {
+        BitmapHeapScan::new(self.buffer_pool, relation, bitmap)
+    }
+
+    /// Starts a [`BitmapHeapScan`] over `relation` with asynchronous lookahead
+    /// prefetching via [`buffer::ReadStream`] and `engine`.
+    pub fn bitmap_heap_scan_with_prefetch(
+        &self,
+        relation: HeapRelation,
+        bitmap: &TIDBitmap,
+        engine: &'a AsyncIoEngine,
+        lookahead: usize,
+    ) -> BitmapHeapScan<'a> {
+        BitmapHeapScan::with_prefetch(self.buffer_pool, relation, bitmap, engine, lookahead)
     }
 }
