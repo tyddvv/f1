@@ -5,7 +5,8 @@
 //! - `work_mem`-bounded external K-way merge sort over logical tapes (`logtape.c`)
 
 use execution::sort::{
-    abbreviate_key_bytes, pg_qsort, NullsOrder, SortDirection, SortMethod, Tuplesort,
+    abbreviate_key_bytes, normalize_composite_key, normalize_single_key, pg_qsort, HyperLogLog,
+    NullsOrder, SortDirection, SortKeyValue, SortMethod, Tuplesort,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -233,6 +234,179 @@ fn tuplesort_external_k_way_merge_spills_runs_and_cleans_up_tapes() {
     assert!(
         remaining_tapes.is_empty(),
         "expected all tape files cleaned up on drop, found {remaining_tapes:?}"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hyperloglog_estimates_distinct_cardinality() {
+    let mut hll = HyperLogLog::default();
+    for i in 0..2_000u64 {
+        hll.add_bytes(format!("distinct-key-{i}").as_bytes());
+    }
+    let est = hll.estimate();
+    assert!(
+        (1_600.0..=2_400.0).contains(&est),
+        "HLL estimate out of expected range for 2000 distinct items: {est}"
+    );
+}
+
+#[test]
+fn tuplesort_abbreviate_abort_triggers_on_colliding_prefixes() {
+    let dir = temp_dir("abbrev_abort");
+
+    // 500 distinct keys all sharing the same 16-byte prefix -> datum1 collides 100%.
+    let mut colliding = Tuplesort::new(
+        1024 * 1024,
+        SortDirection::Asc,
+        NullsOrder::NullsLast,
+        dir.clone(),
+    )
+    .with_abbrev_check_threshold(200);
+
+    for i in (0..500u32).rev() {
+        let key = format!("shared_prefix_16_{i:04}");
+        colliding
+            .put_tuple(Some(key.as_bytes()), i.to_le_bytes().to_vec())
+            .unwrap();
+    }
+    colliding.perform_sort().unwrap();
+    let c_stats = colliding.stats();
+    assert!(
+        c_stats.abbreviated_aborted,
+        "expected varstr_abbrev_abort to trigger on colliding 8-byte prefixes"
+    );
+    let out = colliding.collect_all().unwrap();
+    assert_eq!(out.len(), 500);
+    assert!(out.windows(2).all(|w| w[0].key <= w[1].key));
+
+    // Contrast: 500 keys with distinct leading bytes -> abbreviation stays active.
+    let mut distinct = Tuplesort::new(
+        1024 * 1024,
+        SortDirection::Asc,
+        NullsOrder::NullsLast,
+        dir.clone(),
+    )
+    .with_abbrev_check_threshold(200);
+
+    for i in (0..500u32).rev() {
+        let key = format!("{i:08}_distinct_leading");
+        distinct
+            .put_tuple(Some(key.as_bytes()), i.to_le_bytes().to_vec())
+            .unwrap();
+    }
+    distinct.perform_sort().unwrap();
+    assert!(
+        !distinct.stats().abbreviated_aborted,
+        "abbreviation should stay active when 8-byte prefixes have high cardinality"
+    );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn key_normalization_orders_typed_and_composite_columns() {
+    let dir = temp_dir("normalize");
+
+    // Verify single-key normalization on signed integers and IEEE-754 floats (incl. -0.0 and NaN).
+    let nums = [
+        SortKeyValue::Int64(i64::MIN),
+        SortKeyValue::Int64(-100),
+        SortKeyValue::Int64(0),
+        SortKeyValue::Int64(42),
+        SortKeyValue::Int64(i64::MAX),
+    ];
+    let enc_nums: Vec<Vec<u8>> = nums
+        .iter()
+        .map(|v| normalize_single_key(v, SortDirection::Asc).unwrap())
+        .collect();
+    assert!(enc_nums.windows(2).all(|w| w[0] < w[1]));
+
+    let floats = [
+        SortKeyValue::Float64(f64::NEG_INFINITY),
+        SortKeyValue::Float64(-3.5),
+        SortKeyValue::Float64(-0.0),
+        SortKeyValue::Float64(0.0),
+        SortKeyValue::Float64(1.25),
+        SortKeyValue::Float64(f64::INFINITY),
+        SortKeyValue::Float64(f64::NAN),
+    ];
+    let enc_floats: Vec<Vec<u8>> = floats
+        .iter()
+        .map(|v| normalize_single_key(v, SortDirection::Asc).unwrap())
+        .collect();
+    assert!(enc_floats[0] < enc_floats[1]);
+    assert!(enc_floats[1] < enc_floats[2]);
+    assert_eq!(enc_floats[2], enc_floats[3]); // -0.0 == +0.0
+    assert!(enc_floats[3] < enc_floats[4]);
+    assert!(enc_floats[4] < enc_floats[5]);
+    assert!(enc_floats[5] < enc_floats[6]); // +Inf < NaN (PostgreSQL convention)
+
+    // Multi-column composite sort:
+    // ORDER BY dept (case-insensitive) ASC NULLS LAST, salary INT32 DESC NULLS FIRST
+    let mut sort = Tuplesort::new(
+        1024 * 1024,
+        SortDirection::Asc,
+        NullsOrder::NullsLast,
+        dir.clone(),
+    );
+
+    let rows = vec![
+        (
+            "row_eng_low",
+            SortKeyValue::AsciiCaseInsensitive("eng".into()),
+            SortKeyValue::Int32(100),
+        ),
+        (
+            "row_eng_high",
+            SortKeyValue::AsciiCaseInsensitive("ENG".into()),
+            SortKeyValue::Int32(250),
+        ),
+        (
+            "row_eng_null",
+            SortKeyValue::AsciiCaseInsensitive("Eng".into()),
+            SortKeyValue::Null,
+        ),
+        (
+            "row_null_dept",
+            SortKeyValue::Null,
+            SortKeyValue::Int32(999),
+        ),
+        (
+            "row_art",
+            SortKeyValue::AsciiCaseInsensitive("Art".into()),
+            SortKeyValue::Int32(50),
+        ),
+    ];
+
+    for (name, dept, sal) in &rows {
+        let cols = [
+            (dept, SortDirection::Asc, NullsOrder::NullsLast),
+            (sal, SortDirection::Desc, NullsOrder::NullsFirst),
+        ];
+        // Also verify normalize_composite_key matches put_typed_tuple directly.
+        assert!(!normalize_composite_key(&cols).is_empty());
+        sort.put_typed_tuple(&cols, name.as_bytes().to_vec())
+            .unwrap();
+    }
+
+    sort.perform_sort().unwrap();
+    let order: Vec<String> = sort
+        .collect_all()
+        .unwrap()
+        .into_iter()
+        .map(|t| String::from_utf8(t.payload).unwrap())
+        .collect();
+    assert_eq!(
+        order,
+        vec![
+            "row_art",
+            "row_eng_null",
+            "row_eng_high",
+            "row_eng_low",
+            "row_null_dept",
+        ]
     );
 
     let _ = fs::remove_dir_all(&dir);

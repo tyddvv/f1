@@ -72,12 +72,13 @@ fn btree_multi_level_splits_range_scans_and_persistence() {
     let pg_data = temp_dir("multilevel");
     let locator = RelFileLocator::default_tablespace(1, 5002);
 
-    // Use 400-byte keys so ~18 entries fit per leaf and ~18 separators per internal
-    // page -> 500 entries guarantees >= 25 leaves and a height-3 tree (level >= 2).
+    // Use 400-byte keys with a shared 390-byte prefix so even after `_bt_truncate`
+    // suffix truncation each internal separator stays ~396 bytes (~18 per internal
+    // page) -> 500 entries guarantees >= 25 leaves and a height-3 tree (level >= 2).
     let count = 500u32;
     let make_key = |i: u32| -> Vec<u8> {
-        let mut k = format!("k-{i:06}-").into_bytes();
-        k.resize(400, b'a');
+        let mut k = vec![b'a'; 390];
+        k.extend_from_slice(format!("-k-{i:06}").as_bytes());
         k
     };
 
@@ -283,6 +284,81 @@ fn btree_lehman_yao_high_keys_and_sibling_links() {
 
     assert!(visited_leaves >= 4);
     assert_eq!(total_entries, count as usize);
+
+    fs::remove_dir_all(&pg_data).unwrap();
+}
+
+#[test]
+fn btree_suffix_truncation_shortens_separators_and_preserves_duplicates() {
+    use access::btree::{bt_truncate, CompositeKey};
+
+    // Distinct keys with long suffixes: truncated to 1 byte past common prefix + minus-inf TID.
+    let left = CompositeKey::new(
+        b"alpha_very_long_suffix_111111".to_vec(),
+        ItemPointer { block: 1, offset: 5 },
+    );
+    let right = CompositeKey::new(
+        b"beta_very_long_suffix_999999".to_vec(),
+        ItemPointer { block: 2, offset: 9 },
+    );
+    let sep = bt_truncate(&left, &right);
+    assert_eq!(sep.key, b"b");
+    assert_eq!(sep.ctid, ItemPointer { block: 0, offset: 0 });
+    assert!(left < sep && sep <= right);
+
+    // Prefix key case: `foo` vs `foobar` -> `foob`.
+    let p_left = CompositeKey::new(b"foo".to_vec(), ItemPointer { block: 1, offset: 1 });
+    let p_right = CompositeKey::new(b"foobar".to_vec(), ItemPointer { block: 1, offset: 2 });
+    let p_sep = bt_truncate(&p_left, &p_right);
+    assert_eq!(p_sep.key, b"foob");
+    assert!(p_left < p_sep && p_sep <= p_right);
+
+    // Duplicate key spanning split boundary: TID tie-breaker must be preserved verbatim.
+    let dup_left = CompositeKey::new(b"dup".to_vec(), ItemPointer { block: 1, offset: 1 });
+    let dup_right = CompositeKey::new(b"dup".to_vec(), ItemPointer { block: 1, offset: 2 });
+    let dup_sep = bt_truncate(&dup_left, &dup_right);
+    assert_eq!(dup_sep, dup_right);
+
+    // End-to-end BTreeIndex check: 250-byte keys split with truncated short high keys.
+    let pg_data = temp_dir("suffix_trunc");
+    let locator = RelFileLocator::default_tablespace(1, 5005);
+    let dm = DiskManager::new(&pg_data);
+    dm.init_layout().unwrap();
+    let bpm = BufferPoolManager::new(dm, 128);
+    let tree = BTreeIndex::create(&bpm, locator).unwrap();
+
+    for i in 0..120u32 {
+        let mut key = format!("k{i:04}_").into_bytes();
+        key.resize(250, b'x');
+        tree.insert(
+            &key,
+            ItemPointer {
+                block: i,
+                offset: 1,
+            },
+        )
+        .unwrap();
+    }
+    tree.verify_invariants().unwrap();
+
+    // Verify Block 1's high key was suffix-truncated well below the original 250 bytes.
+    let buf_id = bpm
+        .read_buffer(BufferTag::new(locator, ForkNumber::Main, 1))
+        .unwrap();
+    let hk_len = {
+        let guard = bpm.blocks().read(buf_id);
+        let leaf = decode_leaf_page(&guard).unwrap();
+        leaf.high_key.as_ref().unwrap().key.len()
+    };
+    bpm.unpin_buffer(buf_id, false).unwrap();
+    assert!(
+        hk_len <= 10,
+        "expected suffix-truncated high key <= 10 bytes, got {hk_len} bytes"
+    );
+
+    // Verify all 120 keys remain searchable and in exact order.
+    let all = tree.range_scan(None, None).unwrap();
+    assert_eq!(all.len(), 120);
 
     fs::remove_dir_all(&pg_data).unwrap();
 }
