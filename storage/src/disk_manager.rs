@@ -15,11 +15,11 @@ use crate::fsm::{
 };
 use crate::page::{ItemPointer, Page, PageError, BLCKSZ, ITEM_ID_SIZE, MAX_TUPLE_SIZE};
 use crate::relfile::{BlockNumber, ForkNumber, RelFileLocator, SegmentNumber};
-use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 
 /// Default PostgreSQL segment size: 1 GiB / 8 KiB = 131,072 blocks per file.
 pub const DEFAULT_RELSEG_SIZE: u32 = 131_072;
@@ -35,7 +35,7 @@ struct SegmentKey {
 pub struct DiskManager {
     pg_data: PathBuf,
     relseg_size: u32,
-    open_files: RefCell<HashMap<SegmentKey, File>>,
+    open_files: Mutex<HashMap<SegmentKey, File>>,
 }
 
 impl DiskManager {
@@ -53,7 +53,7 @@ impl DiskManager {
         Self {
             pg_data: pg_data.into(),
             relseg_size,
-            open_files: RefCell::new(HashMap::new()),
+            open_files: Mutex::new(HashMap::new()),
         }
     }
 
@@ -98,7 +98,10 @@ impl DiskManager {
             fork,
             segment: 0,
         };
-        self.open_files.borrow_mut().insert(key, file);
+        self.open_files
+            .lock()
+            .expect("DiskManager fd cache poisoned")
+            .insert(key, file);
         Ok(())
     }
 
@@ -140,7 +143,10 @@ impl DiskManager {
         let (seg, seg_block) = self.split_block(block_num);
         let byte_offset = seg_block as u64 * BLCKSZ as u64;
 
-        let mut cache = self.open_files.borrow_mut();
+        let mut cache = self
+            .open_files
+            .lock()
+            .expect("DiskManager fd cache poisoned");
         let file = self.open_segment_in_cache(&mut cache, locator, fork, seg, false)?;
 
         let mut buf = [0u8; BLCKSZ];
@@ -160,7 +166,10 @@ impl DiskManager {
         let (seg, seg_block) = self.split_block(block_num);
         let byte_offset = seg_block as u64 * BLCKSZ as u64;
 
-        let mut cache = self.open_files.borrow_mut();
+        let mut cache = self
+            .open_files
+            .lock()
+            .expect("DiskManager fd cache poisoned");
         let file = self.open_segment_in_cache(&mut cache, locator, fork, seg, true)?;
 
         file.seek(SeekFrom::Start(byte_offset))?;
@@ -345,7 +354,10 @@ impl DiskManager {
 
     /// Fsyncs all existing segments of a relation fork to durable storage (mirrors `mdsync`).
     pub fn sync(&self, locator: RelFileLocator, fork: ForkNumber) -> io::Result<()> {
-        let mut cache = self.open_files.borrow_mut();
+        let mut cache = self
+            .open_files
+            .lock()
+            .expect("DiskManager fd cache poisoned");
         for seg in 0.. {
             let path = locator.segment_path(&self.pg_data, fork, seg);
             if !path.exists() {
@@ -360,7 +372,8 @@ impl DiskManager {
     /// Closes cached descriptors and deletes all segment files for a relation fork (mirrors `mdunlink`).
     pub fn unlink(&self, locator: RelFileLocator, fork: ForkNumber) -> io::Result<()> {
         self.open_files
-            .borrow_mut()
+            .lock()
+            .expect("DiskManager fd cache poisoned")
             .retain(|k, _| !(k.locator == locator && k.fork == fork));
 
         for seg in 0.. {
@@ -392,7 +405,10 @@ impl DiskManager {
 
     /// Number of currently cached open segment file descriptors.
     pub fn open_fd_count(&self) -> usize {
-        self.open_files.borrow().len()
+        self.open_files
+            .lock()
+            .expect("DiskManager fd cache poisoned")
+            .len()
     }
 
     fn open_segment_in_cache<'a>(
