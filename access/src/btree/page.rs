@@ -121,6 +121,48 @@ impl CompositeKey {
     }
 }
 
+/// PostgreSQL-style suffix truncation (`_bt_truncate` in
+/// `src/backend/access/nbtree/nbtutils.c`, PG 12+).
+///
+/// Given the last entry on the left split half (`last_left`) and the first
+/// entry on the right split half (`first_right`) with `last_left < first_right`,
+/// returns the shortest separator key `sep` such that
+/// `last_left < sep <= first_right`:
+/// - When `last_left.key < first_right.key`, strips all bytes beyond the first
+///   distinguishing byte (`first_right.key[..=lcp]`) and resets the heap-TID
+///   tie-breaker to `(0, 0)` (minus-infinity), maximizing internal-page fanout.
+/// - When `last_left.key == first_right.key` (duplicate keys spanning the split
+///   boundary), preserves `first_right` verbatim so the heap-TID tie-breaker
+///   remains intact.
+pub fn bt_truncate(last_left: &CompositeKey, first_right: &CompositeKey) -> CompositeKey {
+    debug_assert!(
+        last_left < first_right,
+        "bt_truncate requires last_left < first_right"
+    );
+
+    if last_left.key == first_right.key {
+        return first_right.clone();
+    }
+
+    let lcp = last_left
+        .key
+        .iter()
+        .zip(&first_right.key)
+        .take_while(|(a, b)| a == b)
+        .count();
+
+    let truncated_len = (lcp + 1).min(first_right.key.len());
+    let truncated = CompositeKey {
+        key: first_right.key[..truncated_len].to_vec(),
+        ctid: ItemPointer {
+            block: 0,
+            offset: 0,
+        },
+    };
+    debug_assert!(last_left < &truncated && &truncated <= first_right);
+    truncated
+}
+
 impl Ord for CompositeKey {
     fn cmp(&self, other: &Self) -> Ordering {
         self.key

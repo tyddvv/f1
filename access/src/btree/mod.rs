@@ -13,7 +13,7 @@ pub mod page;
 
 pub use index::{BTreeError, BTreeIndex};
 pub use page::{
-    BTPageOpaque, BTreeMetaData, CompositeKey, InternalEntry, BTP_DELETED, BTP_HALF_DEAD,
-    BTP_LEAF, BTP_META, BTP_ROOT, BTREE_MAGIC, BTREE_METAPAGE, BTREE_VERSION, BT_OPAQUE_SIZE,
-    INVALID_BLOCK, MAX_KEY_SIZE,
+    bt_truncate, BTPageOpaque, BTreeMetaData, CompositeKey, InternalEntry, BTP_DELETED,
+    BTP_HALF_DEAD, BTP_LEAF, BTP_META, BTP_ROOT, BTREE_MAGIC, BTREE_METAPAGE, BTREE_VERSION,
+    BT_OPAQUE_SIZE, INVALID_BLOCK, MAX_KEY_SIZE,
 };

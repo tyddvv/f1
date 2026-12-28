@@ -18,7 +18,7 @@
 //!   supported and deterministically ordered by heap [`ItemPointer`].
 
 use crate::btree::page::{
-    decode_internal_page, decode_leaf_page, decode_metapage, encode_metapage,
+    bt_truncate, decode_internal_page, decode_leaf_page, decode_metapage, encode_metapage,
     new_empty_btree_page, read_opaque, write_opaque, BTPageOpaque, BTreeMetaData, CompositeKey,
     DecodedInternalPage, DecodedLeafPage, InternalEntry, BTP_LEAF, BTP_ROOT, BTREE_METAPAGE,
     BTREE_VERSION, INVALID_BLOCK, MAX_KEY_SIZE,
@@ -790,10 +790,14 @@ impl<'a> BTreeIndex<'a> {
             return Ok(LeafInsertAction::Inserted);
         }
 
-        // Split the leaf roughly in half by byte size.
+        // Split the leaf roughly in half by byte size and apply PostgreSQL
+        // `_bt_truncate` suffix truncation to the separator / high key.
         let split_idx = choose_leaf_split_index(&leaf.entries);
         let right_entries = leaf.entries.split_off(split_idx);
-        let split_key = right_entries[0].clone();
+        let split_key = bt_truncate(
+            leaf.entries.last().expect("left split half is non-empty"),
+            &right_entries[0],
+        );
 
         let old_right_blk = leaf.opaque.btpo_next;
         let old_high_key = leaf.high_key.take();
