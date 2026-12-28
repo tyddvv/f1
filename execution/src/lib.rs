@@ -3,11 +3,16 @@
 //! Executes physical [`PlanNode`] trees produced by [`sql`] using the Volcano
 //! (iterator) model, delegating storage reads and writes to [`access`].
 
+pub mod agg;
 pub mod sort;
 
 use access::TableAccessMethod;
 use sql::PlanNode;
 
+pub use agg::{
+    AggFunc, AggNode, AggSpec, AggState, AggStats, AggStrategy, AggValue, GroupRow,
+    HASHAGG_SPILL_PARTITIONS,
+};
 pub use sort::{
     abbreviate_key_bytes, normalize_composite_key, normalize_single_key, pg_qsort, pg_qsort_by,
     HyperLogLog, LogicalTapeSet, NullsOrder, SortDirection, SortKeyValue, SortMethod, SortTuple,
