@@ -7,6 +7,7 @@ repository.workspace = true
 description = "Buffer pool manager for caching 8 KiB pages backed by storage"
 
 [dependencies]
+common = { path = "../common" }
 disk_manager = { package = "disk_manager", path = "../storage" }
 
 [lints]

@@ -29,7 +29,7 @@ use disk_manager::{DiskManager, ForkNumber, Page, RelFileLocator};
 use std::fmt;
 use std::io;
 
-pub use blocks::BufferBlocks;
+pub use blocks::{BufferBlocks, BufferFrameReadGuard, BufferFrameWriteGuard};
 pub use desc::{
     BufferDesc, BM_DIRTY, BM_IO_ERROR, BM_IO_IN_PROGRESS, BM_JUST_DIRTIED, BM_MAX_USAGE_COUNT,
     BM_PERMANENT, BM_TAG_VALID, BM_VALID, BUF_REFCOUNT_MASK, BUF_USAGECOUNT_MASK,
