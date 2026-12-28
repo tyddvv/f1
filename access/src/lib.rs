@@ -4,6 +4,7 @@
 //! against the [`buffer`] crate.
 
 pub mod bitmap;
+pub mod bloom;
 pub mod btree;
 pub mod hash;
 
@@ -11,10 +12,15 @@ use buffer::{AsyncIoEngine, BufferPoolManager};
 use disk_manager::RelFileLocator;
 
 pub use bitmap::{
-    bitmap_index_scan_btree_eq, bitmap_index_scan_btree_range, bitmap_index_scan_hash_eq,
-    BitmapHeapScan, BitmapHeapTuple, BitmapScanError, BitmapScanStats, TBMIterateResult,
-    TBMIterator, TIDBitmap, DEFAULT_WORK_MEM, EXACT_PAGE_BYTES, LOSSY_CHUNK_BYTES,
-    MAX_OFFSETS_PER_PAGE, PAGES_PER_CHUNK,
+    bitmap_index_scan_bloom_eq, bitmap_index_scan_btree_eq, bitmap_index_scan_btree_range,
+    bitmap_index_scan_hash_eq, BitmapHeapScan, BitmapHeapTuple, BitmapScanError, BitmapScanStats,
+    TBMIterateResult, TBMIterator, TIDBitmap, DEFAULT_WORK_MEM, EXACT_PAGE_BYTES,
+    LOSSY_CHUNK_BYTES, MAX_OFFSETS_PER_PAGE, PAGES_PER_CHUNK,
+};
+pub use bloom::{
+    hash_bytes_extended, optimal_k_hash_funcs, BloomFilter, BloomFilterError, BloomIndex,
+    BloomIndexError, BloomMetaData, BloomOptions, BloomPageError, BloomPageOpaque, BloomSignature,
+    BloomTuple, BloomVacuumStats,
 };
 pub use btree::{BTPageOpaque, BTreeError, BTreeIndex, BTreeMetaData, CompositeKey};
 pub use hash::{

@@ -15,6 +15,7 @@
 //!    with optional [`BufferAccessStrategy`] ring buffers and execution stats.
 
 use crate::bitmap::tidbitmap::{TBMIterateResult, TIDBitmap};
+use crate::bloom::{BloomIndex, BloomIndexError};
 use crate::btree::{BTreeError, BTreeIndex};
 use crate::hash::{HashIndex, HashIndexError};
 use crate::HeapRelation;
@@ -292,7 +293,10 @@ impl<'a> BitmapHeapScan<'a> {
                     self.stats.lossy_blocks_visited += 1;
                     for (offset, bytes) in guard.items() {
                         self.page_tuples.push_back(BitmapHeapTuple {
-                            ctid: ItemPointer { block: blockno, offset },
+                            ctid: ItemPointer {
+                                block: blockno,
+                                offset,
+                            },
                             data: bytes.to_vec(),
                             recheck: true,
                         });
@@ -376,6 +380,23 @@ pub fn bitmap_index_scan_hash_eq(
     bitmap: &mut TIDBitmap,
 ) -> Result<usize, HashIndexError> {
     let tids = index.search(key)?;
+    let count = tids.len();
+    bitmap.add_tuples(&tids, true);
+    Ok(count)
+}
+
+/// Executes a Bitmap Index Scan for multi-column equality predicates against a
+/// [`BloomIndex`], inserting all candidate [`ItemPointer`]s into `bitmap` with
+/// **`recheck = true`** (because Bloom signatures can produce false positives
+/// and always require heap-tuple rechecking).
+///
+/// Returns the number of candidate TIDs added to `bitmap`.
+pub fn bitmap_index_scan_bloom_eq(
+    index: &BloomIndex<'_>,
+    predicates: &[(usize, &[u8])],
+    bitmap: &mut TIDBitmap,
+) -> Result<usize, BloomIndexError> {
+    let tids = index.search(predicates)?;
     let count = tids.len();
     bitmap.add_tuples(&tids, true);
     Ok(count)

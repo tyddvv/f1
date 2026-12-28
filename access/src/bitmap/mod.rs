@@ -7,14 +7,15 @@
 //!   `intersect` (`BitmapAnd`), and physical block order iteration.
 //! - [`scan`] — [`BitmapHeapScan`] supporting synchronous and [`buffer::ReadStream`]
 //!   prefetched heap reads, exact/lossy recheck filtering, and Bitmap Index Scan
-//!   helpers for [`crate::BTreeIndex`] and [`crate::HashIndex`].
+//!   helpers for [`crate::BTreeIndex`], [`crate::HashIndex`], and
+//!   [`crate::BloomIndex`].
 
 pub mod scan;
 pub mod tidbitmap;
 
 pub use scan::{
-    bitmap_index_scan_btree_eq, bitmap_index_scan_btree_range, bitmap_index_scan_hash_eq,
-    BitmapHeapScan, BitmapHeapTuple, BitmapScanError, BitmapScanStats,
+    bitmap_index_scan_bloom_eq, bitmap_index_scan_btree_eq, bitmap_index_scan_btree_range,
+    bitmap_index_scan_hash_eq, BitmapHeapScan, BitmapHeapTuple, BitmapScanError, BitmapScanStats,
 };
 pub use tidbitmap::{
     TBMIterateResult, TBMIterator, TIDBitmap, DEFAULT_WORK_MEM, EXACT_PAGE_BYTES,
