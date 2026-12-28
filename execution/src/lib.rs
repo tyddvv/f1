@@ -3,8 +3,15 @@
 //! Executes physical [`PlanNode`] trees produced by [`sql`] using the Volcano
 //! (iterator) model, delegating storage reads and writes to [`access`].
 
+pub mod sort;
+
 use access::TableAccessMethod;
 use sql::PlanNode;
+
+pub use sort::{
+    abbreviate_key_bytes, pg_qsort, pg_qsort_by, LogicalTapeSet, NullsOrder, SortDirection,
+    SortMethod, SortTuple, TapeReader, Tuplesort, TuplesortStats,
+};
 
 /// Runs a physical query plan against the storage engine.
 pub struct Executor<'a> {
