@@ -13,11 +13,17 @@
 //!    spills them to [`LogicalTapeSet`] on disk, and streams the final sorted
 //!    output through a K-way merge min-heap.
 
+use crate::sort::hyperloglog::HyperLogLog;
 use crate::sort::logtape::{LogicalTapeSet, TapeReader};
+use crate::sort::normalize::{normalize_composite_key, SortKeyValue};
 use crate::sort::qsort::{abbreviate_key_bytes, pg_qsort_by};
 use std::cmp::Ordering;
 use std::io;
 use std::path::PathBuf;
+
+/// Default number of input tuples before running PostgreSQL's `HyperLogLog`
+/// `abbreviate_abort` check (`10_000` in `varstr_abbrev_abort`).
+pub const DEFAULT_ABBREV_CHECK_THRESHOLD: u64 = 10_000;
 
 /// Sort direction (`ASC` vs `DESC`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -63,6 +69,9 @@ pub struct TuplesortStats {
     pub runs_created: usize,
     /// Total bytes written to temporary run files on disk.
     pub disk_bytes_written: u64,
+    /// Whether `datum1` abbreviated-key comparisons were aborted by the
+    /// `HyperLogLog` cardinality check (`varstr_abbrev_abort`).
+    pub abbreviated_aborted: bool,
 }
 
 /// A single tuple held by [`Tuplesort`], mirroring PostgreSQL's `SortTuple`
@@ -114,6 +123,17 @@ pub fn compare_sort_tuples(
     direction: SortDirection,
     nulls: NullsOrder,
 ) -> Ordering {
+    compare_sort_tuples_mode(a, b, direction, nulls, true)
+}
+
+#[inline]
+fn compare_sort_tuples_mode(
+    a: &SortTuple,
+    b: &SortTuple,
+    direction: SortDirection,
+    nulls: NullsOrder,
+    use_abbreviated: bool,
+) -> Ordering {
     match (a.is_null, b.is_null) {
         (true, true) => return Ordering::Equal,
         (true, false) => {
@@ -131,10 +151,14 @@ pub fn compare_sort_tuples(
         (false, false) => {}
     }
 
-    // Fast path: single 64-bit integer comparison on abbreviated `datum1`.
-    let base_ord = match a.datum1.cmp(&b.datum1) {
-        Ordering::Equal => a.key.cmp(&b.key),
-        non_eq => non_eq,
+    let base_ord = if use_abbreviated {
+        // Fast path: single 64-bit integer comparison on abbreviated `datum1`.
+        match a.datum1.cmp(&b.datum1) {
+            Ordering::Equal => a.key.cmp(&b.key),
+            non_eq => non_eq,
+        }
+    } else {
+        a.key.cmp(&b.key)
     };
 
     match direction {
@@ -181,6 +205,12 @@ pub struct Tuplesort {
     tapes: Option<LogicalTapeSet>,
     tape_readers: Vec<TapeReader>,
     merge_heap: Vec<MergeHeapEntry>,
+
+    use_abbreviated: bool,
+    abbreviated_aborted: bool,
+    next_abbrev_check: u64,
+    abbrev_card: HyperLogLog,
+    full_card: HyperLogLog,
 }
 
 impl Tuplesort {
@@ -208,6 +238,11 @@ impl Tuplesort {
             tapes: None,
             tape_readers: Vec::new(),
             merge_heap: Vec::new(),
+            use_abbreviated: true,
+            abbreviated_aborted: false,
+            next_abbrev_check: DEFAULT_ABBREV_CHECK_THRESHOLD,
+            abbrev_card: HyperLogLog::default(),
+            full_card: HyperLogLog::default(),
         }
     }
 
@@ -218,6 +253,29 @@ impl Tuplesort {
         self
     }
 
+    /// Overrides the tuple count threshold at which PostgreSQL's `HyperLogLog`
+    /// `abbreviate_abort` effectiveness check runs (defaults to
+    /// [`DEFAULT_ABBREV_CHECK_THRESHOLD`]).
+    #[must_use]
+    pub fn with_abbrev_check_threshold(mut self, threshold: u64) -> Self {
+        self.next_abbrev_check = threshold.max(1);
+        self
+    }
+
+    /// Feeds a multi-column typed tuple into the sort by normalizing all
+    /// columns into a single order-preserving binary key
+    /// ([`normalize_composite_key`]).
+    ///
+    /// Intended for a [`Tuplesort`] configured with `SortDirection::Asc`.
+    pub fn put_typed_tuple(
+        &mut self,
+        cols: &[(&SortKeyValue, SortDirection, NullsOrder)],
+        payload: Vec<u8>,
+    ) -> io::Result<()> {
+        let normalized = normalize_composite_key(cols);
+        self.put_tuple(Some(&normalized), payload)
+    }
+
     /// Feeds a single tuple into the sort (`tuplesort_puttuple`).
     pub fn put_tuple(&mut self, key: Option<&[u8]>, payload: Vec<u8>) -> io::Result<()> {
         self.tuples_input += 1;
@@ -226,7 +284,24 @@ impl Tuplesort {
             return Ok(());
         }
 
-        let tuple = SortTuple::new(key, payload);
+        let tuple = if self.use_abbreviated {
+            let t = SortTuple::new(key, payload);
+            if !t.is_null {
+                self.abbrev_card.add_u64(t.datum1);
+                self.full_card.add_bytes(&t.key);
+                if self.tuples_input >= self.next_abbrev_check {
+                    self.maybe_abort_abbreviation();
+                }
+            }
+            t
+        } else {
+            SortTuple {
+                datum1: 0,
+                is_null: key.is_none(),
+                key: key.map(<[u8]>::to_vec).unwrap_or_default(),
+                payload,
+            }
+        };
         let tup_bytes = tuple.mem_bytes();
 
         match self.state {
@@ -378,19 +453,35 @@ impl Tuplesort {
             peak_mem_bytes: self.peak_mem_bytes,
             runs_created,
             disk_bytes_written,
+            abbreviated_aborted: self.abbreviated_aborted,
+        }
+    }
+
+    /// Mirrors PostgreSQL's `varstr_abbrev_abort`: aborts `datum1` abbreviation
+    /// if the HyperLogLog-estimated distinct count of 8-byte prefixes is less
+    /// than 25% of the full-key distinct count.
+    fn maybe_abort_abbreviation(&mut self) {
+        let abbrev_est = self.abbrev_card.estimate();
+        let full_est = self.full_card.estimate();
+        if full_est > 10.0 && abbrev_est < full_est * 0.25 {
+            self.use_abbreviated = false;
+            self.abbreviated_aborted = true;
+        } else {
+            self.next_abbrev_check = self.next_abbrev_check.saturating_mul(2);
         }
     }
 
     #[inline]
     fn cmp_tuples(&self, a: &SortTuple, b: &SortTuple) -> Ordering {
-        compare_sort_tuples(a, b, self.direction, self.nulls)
+        compare_sort_tuples_mode(a, b, self.direction, self.nulls, self.use_abbreviated)
     }
 
     fn sort_memtuples(&mut self) {
         let dir = self.direction;
         let nulls = self.nulls;
+        let use_abbrev = self.use_abbreviated;
         pg_qsort_by(&mut self.memtuples, &mut |a, b| {
-            compare_sort_tuples(a, b, dir, nulls)
+            compare_sort_tuples_mode(a, b, dir, nulls, use_abbrev)
         });
     }
 

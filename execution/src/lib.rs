@@ -9,8 +9,9 @@ use access::TableAccessMethod;
 use sql::PlanNode;
 
 pub use sort::{
-    abbreviate_key_bytes, pg_qsort, pg_qsort_by, LogicalTapeSet, NullsOrder, SortDirection,
-    SortMethod, SortTuple, TapeReader, Tuplesort, TuplesortStats,
+    abbreviate_key_bytes, normalize_composite_key, normalize_single_key, pg_qsort, pg_qsort_by,
+    HyperLogLog, LogicalTapeSet, NullsOrder, SortDirection, SortKeyValue, SortMethod, SortTuple,
+    TapeReader, Tuplesort, TuplesortStats,
 };
 
 /// Runs a physical query plan against the storage engine.
