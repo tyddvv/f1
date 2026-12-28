@@ -114,10 +114,7 @@ impl BufferBlocks {
     pub fn read(&self, buf_id: BufferId) -> BufferFrameReadGuard<'_> {
         let frame = &self.frames[buf_id];
         let latch = frame.latch.acquire_shared();
-        let guard = frame
-            .page
-            .read()
-            .expect("BufferBlocks frame lock poisoned");
+        let guard = frame.page.read().expect("BufferBlocks frame lock poisoned");
         BufferFrameReadGuard {
             guard,
             _latch: latch,
@@ -129,10 +126,7 @@ impl BufferBlocks {
     pub fn try_read(&self, buf_id: BufferId) -> Option<BufferFrameReadGuard<'_>> {
         let frame = &self.frames[buf_id];
         let latch = frame.latch.conditional_acquire(LWLockMode::Shared)?;
-        let guard = frame
-            .page
-            .read()
-            .expect("BufferBlocks frame lock poisoned");
+        let guard = frame.page.read().expect("BufferBlocks frame lock poisoned");
         Some(BufferFrameReadGuard {
             guard,
             _latch: latch,

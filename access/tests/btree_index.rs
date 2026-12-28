@@ -1,9 +1,7 @@
 //! Integration tests for PostgreSQL-style Lehman-Yao B-link tree (`access::btree`).
 
-use access::btree::{
-    BTreeError, BTreeIndex, BTREE_VERSION, INVALID_BLOCK, MAX_KEY_SIZE,
-};
 use access::btree::page::{decode_leaf_page, read_opaque};
+use access::btree::{BTreeError, BTreeIndex, BTREE_VERSION, INVALID_BLOCK, MAX_KEY_SIZE};
 use buffer::{BufferPoolManager, BufferTag};
 use disk_manager::{DiskManager, ForkNumber, ItemPointer, RelFileLocator};
 use std::fs;
@@ -35,9 +33,18 @@ fn btree_basic_insert_search_delete_and_duplicates() {
     assert_eq!(meta.level, 0);
     assert_eq!(meta.num_tuples, 0);
 
-    let c1 = ItemPointer { block: 1, offset: 1 };
-    let c2 = ItemPointer { block: 1, offset: 2 };
-    let c3 = ItemPointer { block: 2, offset: 5 };
+    let c1 = ItemPointer {
+        block: 1,
+        offset: 1,
+    };
+    let c2 = ItemPointer {
+        block: 1,
+        offset: 2,
+    };
+    let c3 = ItemPointer {
+        block: 2,
+        offset: 5,
+    };
 
     tree.insert(b"banana", c1).unwrap();
     tree.insert(b"apple", c2).unwrap();
@@ -196,10 +203,22 @@ fn btree_duplicate_keys_spanning_multiple_leaf_pages() {
         tree.insert(&dup_key, ctid).unwrap();
     }
     // Surround with smaller and larger keys.
-    tree.insert(&[b'A'; 200], ItemPointer { block: 999, offset: 1 })
-        .unwrap();
-    tree.insert(&[b'Z'; 200], ItemPointer { block: 999, offset: 2 })
-        .unwrap();
+    tree.insert(
+        &[b'A'; 200],
+        ItemPointer {
+            block: 999,
+            offset: 1,
+        },
+    )
+    .unwrap();
+    tree.insert(
+        &[b'Z'; 200],
+        ItemPointer {
+            block: 999,
+            offset: 2,
+        },
+    )
+    .unwrap();
 
     assert!(tree.read_meta().unwrap().level >= 1);
     tree.verify_invariants().unwrap();
@@ -267,7 +286,10 @@ fn btree_lehman_yao_high_keys_and_sibling_links() {
             if opaque.is_rightmost() {
                 assert!(leaf.high_key.is_none());
             } else {
-                let hk = leaf.high_key.as_ref().expect("non-rightmost leaf must have high key");
+                let hk = leaf
+                    .high_key
+                    .as_ref()
+                    .expect("non-rightmost leaf must have high key");
                 assert!(
                     leaf.entries.last().unwrap() < hk,
                     "all leaf entries must be strictly < high_key"
@@ -295,27 +317,63 @@ fn btree_suffix_truncation_shortens_separators_and_preserves_duplicates() {
     // Distinct keys with long suffixes: truncated to 1 byte past common prefix + minus-inf TID.
     let left = CompositeKey::new(
         b"alpha_very_long_suffix_111111".to_vec(),
-        ItemPointer { block: 1, offset: 5 },
+        ItemPointer {
+            block: 1,
+            offset: 5,
+        },
     );
     let right = CompositeKey::new(
         b"beta_very_long_suffix_999999".to_vec(),
-        ItemPointer { block: 2, offset: 9 },
+        ItemPointer {
+            block: 2,
+            offset: 9,
+        },
     );
     let sep = bt_truncate(&left, &right);
     assert_eq!(sep.key, b"b");
-    assert_eq!(sep.ctid, ItemPointer { block: 0, offset: 0 });
+    assert_eq!(
+        sep.ctid,
+        ItemPointer {
+            block: 0,
+            offset: 0
+        }
+    );
     assert!(left < sep && sep <= right);
 
     // Prefix key case: `foo` vs `foobar` -> `foob`.
-    let p_left = CompositeKey::new(b"foo".to_vec(), ItemPointer { block: 1, offset: 1 });
-    let p_right = CompositeKey::new(b"foobar".to_vec(), ItemPointer { block: 1, offset: 2 });
+    let p_left = CompositeKey::new(
+        b"foo".to_vec(),
+        ItemPointer {
+            block: 1,
+            offset: 1,
+        },
+    );
+    let p_right = CompositeKey::new(
+        b"foobar".to_vec(),
+        ItemPointer {
+            block: 1,
+            offset: 2,
+        },
+    );
     let p_sep = bt_truncate(&p_left, &p_right);
     assert_eq!(p_sep.key, b"foob");
     assert!(p_left < p_sep && p_sep <= p_right);
 
     // Duplicate key spanning split boundary: TID tie-breaker must be preserved verbatim.
-    let dup_left = CompositeKey::new(b"dup".to_vec(), ItemPointer { block: 1, offset: 1 });
-    let dup_right = CompositeKey::new(b"dup".to_vec(), ItemPointer { block: 1, offset: 2 });
+    let dup_left = CompositeKey::new(
+        b"dup".to_vec(),
+        ItemPointer {
+            block: 1,
+            offset: 1,
+        },
+    );
+    let dup_right = CompositeKey::new(
+        b"dup".to_vec(),
+        ItemPointer {
+            block: 1,
+            offset: 2,
+        },
+    );
     let dup_sep = bt_truncate(&dup_left, &dup_right);
     assert_eq!(dup_sep, dup_right);
 

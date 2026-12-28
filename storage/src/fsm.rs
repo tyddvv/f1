@@ -125,8 +125,8 @@ impl FsmPage {
 
     /// Reads the `fp_next_slot` hint stored in the FSM page header area.
     pub fn next_slot(&self) -> u32 {
-        let bytes = &self.page.as_bytes()
-            [FSM_NEXT_SLOT_OFFSET..FSM_NEXT_SLOT_OFFSET + FSM_NEXT_SLOT_SIZE];
+        let bytes =
+            &self.page.as_bytes()[FSM_NEXT_SLOT_OFFSET..FSM_NEXT_SLOT_OFFSET + FSM_NEXT_SLOT_SIZE];
         u32::from_le_bytes(bytes.try_into().unwrap())
     }
 

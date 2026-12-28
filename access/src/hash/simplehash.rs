@@ -126,7 +126,9 @@ impl<K: Eq + Hash, V> SimpleHash<K, V> {
         loop {
             let stop = match &self.slots[idx] {
                 Slot::Empty => true,
-                Slot::InUse { hash: h, key: k, .. } => {
+                Slot::InUse {
+                    hash: h, key: k, ..
+                } => {
                     if *h == hash && k == key {
                         break;
                     }
@@ -158,7 +160,9 @@ impl<K: Eq + Hash, V> SimpleHash<K, V> {
         loop {
             match &self.slots[idx] {
                 Slot::Empty => return None,
-                Slot::InUse { hash: h, key: k, .. } => {
+                Slot::InUse {
+                    hash: h, key: k, ..
+                } => {
                     if *h == hash && k == key {
                         break;
                     }

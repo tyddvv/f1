@@ -86,17 +86,41 @@ fn insert_tuple_reuses_earlier_page_via_fsm() {
     let rel = RelFileLocator::default_tablespace(1, 7001);
 
     // 1. Insert 5000 B -> lands on page 0 (leaves ~3164 B free).
-    let ctid0 = dm.insert_tuple(rel, ForkNumber::Main, &vec![b'A'; 5000]).unwrap();
-    assert_eq!(ctid0, ItemPointer { block: 0, offset: 1 });
+    let ctid0 = dm
+        .insert_tuple(rel, ForkNumber::Main, &vec![b'A'; 5000])
+        .unwrap();
+    assert_eq!(
+        ctid0,
+        ItemPointer {
+            block: 0,
+            offset: 1
+        }
+    );
 
     // 2. Insert 5000 B -> won't fit on page 0 -> extends to page 1 (leaves ~3164 B free).
-    let ctid1 = dm.insert_tuple(rel, ForkNumber::Main, &vec![b'B'; 5000]).unwrap();
-    assert_eq!(ctid1, ItemPointer { block: 1, offset: 1 });
+    let ctid1 = dm
+        .insert_tuple(rel, ForkNumber::Main, &vec![b'B'; 5000])
+        .unwrap();
+    assert_eq!(
+        ctid1,
+        ItemPointer {
+            block: 1,
+            offset: 1
+        }
+    );
     assert_eq!(dm.nblocks(rel, ForkNumber::Main).unwrap(), 2);
 
     // 3. Insert 1000 B -> FSM should route it back to page 0 instead of page 1!
-    let ctid2 = dm.insert_tuple(rel, ForkNumber::Main, &vec![b'C'; 1000]).unwrap();
-    assert_eq!(ctid2, ItemPointer { block: 0, offset: 2 });
+    let ctid2 = dm
+        .insert_tuple(rel, ForkNumber::Main, &vec![b'C'; 1000])
+        .unwrap();
+    assert_eq!(
+        ctid2,
+        ItemPointer {
+            block: 0,
+            offset: 2
+        }
+    );
     assert_eq!(dm.nblocks(rel, ForkNumber::Main).unwrap(), 2);
 
     // 4. Verify _fsm fork exists on disk, checksum is valid, and recorded free space matches.
@@ -106,11 +130,22 @@ fn insert_tuple_reuses_earlier_page_via_fsm() {
 
     let page0 = dm.read_page(rel, ForkNumber::Main, 0).unwrap();
     let expected_cat_bytes = fsm_cat_to_avail(fsm_space_avail_to_cat(page0.free_space()));
-    assert_eq!(get_recorded_free_space(&dm, rel, 0).unwrap(), expected_cat_bytes);
+    assert_eq!(
+        get_recorded_free_space(&dm, rel, 0).unwrap(),
+        expected_cat_bytes
+    );
 
     // 5. Insert 2500 B -> page 0 now only has ~2160 B free, so FSM routes it to page 1!
-    let ctid3 = dm.insert_tuple(rel, ForkNumber::Main, &vec![b'D'; 2500]).unwrap();
-    assert_eq!(ctid3, ItemPointer { block: 1, offset: 2 });
+    let ctid3 = dm
+        .insert_tuple(rel, ForkNumber::Main, &vec![b'D'; 2500])
+        .unwrap();
+    assert_eq!(
+        ctid3,
+        ItemPointer {
+            block: 1,
+            offset: 2
+        }
+    );
     assert_eq!(dm.nblocks(rel, ForkNumber::Main).unwrap(), 2);
 
     fs::remove_dir_all(&pg_data).unwrap();
@@ -137,8 +172,16 @@ fn insert_tuple_heals_stale_fsm_entry() {
     assert_eq!(get_page_with_free_space(&dm, rel, 2000).unwrap(), Some(0));
 
     // insert_tuple should detect NotEnoughSpace on block 0, heal `_fsm`, and extend to block 1.
-    let ctid = dm.insert_tuple(rel, ForkNumber::Main, &vec![b'Q'; 2000]).unwrap();
-    assert_eq!(ctid, ItemPointer { block: 1, offset: 1 });
+    let ctid = dm
+        .insert_tuple(rel, ForkNumber::Main, &vec![b'Q'; 2000])
+        .unwrap();
+    assert_eq!(
+        ctid,
+        ItemPointer {
+            block: 1,
+            offset: 1
+        }
+    );
 
     // FSM now reflects page 0's real low free space and no longer suggests it for 2000 B.
     let healed_free = get_recorded_free_space(&dm, rel, 0).unwrap();
@@ -182,7 +225,10 @@ fn rebuild_fsm_and_multi_page_fsm_addressing() {
 
     record_page_with_free_space(&dm, rel2, far_block, 4096).unwrap();
     assert_eq!(dm.nblocks(rel2, ForkNumber::Fsm).unwrap(), 2);
-    assert_eq!(get_page_with_free_space(&dm, rel2, 4000).unwrap(), Some(far_block));
+    assert_eq!(
+        get_page_with_free_space(&dm, rel2, 4000).unwrap(),
+        Some(far_block)
+    );
     assert_eq!(get_recorded_free_space(&dm, rel2, far_block).unwrap(), 4096);
 
     // Reject oversized tuple cleanly without mutating anything.

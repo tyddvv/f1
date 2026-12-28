@@ -21,7 +21,7 @@ pub use dshash::{DsHash, DSHASH_MAX_LOAD_FACTOR, DSHASH_NUM_PARTITIONS};
 pub use dynahash::{DynaHash, DEFAULT_FILL_FACTOR, DEFAULT_SEG_SIZE};
 pub use hash_index::{
     hash_key_u32, hash_to_bucket, HashIndex, HashIndexError, HashMetaData, HashPageOpaque,
-    HASH_MAGIC, HASH_METAPAGE, HASHO_PAGE_ID, INVALID_BLOCK, LH_BUCKET_PAGE, LH_META_PAGE,
+    HASHO_PAGE_ID, HASH_MAGIC, HASH_METAPAGE, INVALID_BLOCK, LH_BUCKET_PAGE, LH_META_PAGE,
     LH_OVERFLOW_PAGE, MAX_HASH_BUCKETS,
 };
 pub use hashjoin::{HashJoinStats, HybridHashJoin, JoinMatch};

@@ -280,11 +280,9 @@ impl<'a> HashIndex<'a> {
             return Ok(results);
         }
 
-        let mut cur_buf = self.bpm.read_buffer(BufferTag::new(
-            self.locator,
-            ForkNumber::Main,
-            primary_blk,
-        ))?;
+        let mut cur_buf =
+            self.bpm
+                .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, primary_blk))?;
         let mut cur_guard = self.bpm.blocks().read(cur_buf);
 
         loop {
@@ -304,11 +302,9 @@ impl<'a> HashIndex<'a> {
 
             // Lock coupling along the overflow chain: acquire next page's
             // BufferContent LWLock before releasing the current page's latch.
-            let next_buf = self.bpm.read_buffer(BufferTag::new(
-                self.locator,
-                ForkNumber::Main,
-                next_blk,
-            ))?;
+            let next_buf =
+                self.bpm
+                    .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, next_blk))?;
             let next_guard = self.bpm.blocks().read(next_buf);
             drop(cur_guard);
             self.bpm.unpin_buffer(cur_buf, false)?;

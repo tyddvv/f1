@@ -200,7 +200,10 @@ impl<K: Eq + Hash, V> DsHash<K, V> {
             .iter()
             .map(|slot| {
                 let _lw = slot.latch.acquire_shared();
-                slot.data.read().expect("DsHash partition lock poisoned").len
+                slot.data
+                    .read()
+                    .expect("DsHash partition lock poisoned")
+                    .len
             })
             .sum()
     }

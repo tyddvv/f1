@@ -83,18 +83,42 @@ fn tidbitmap_exact_ordering_and_deduplication() {
     // Insert TIDs out of physical block & offset order, with duplicates.
     tbm.add_tuples(
         &[
-            ItemPointer { block: 10, offset: 5 },
-            ItemPointer { block: 2, offset: 9 },
-            ItemPointer { block: 10, offset: 1 },
-            ItemPointer { block: 2, offset: 3 },
-            ItemPointer { block: 10, offset: 5 }, // duplicate
-            ItemPointer { block: 0, offset: 1 },
+            ItemPointer {
+                block: 10,
+                offset: 5,
+            },
+            ItemPointer {
+                block: 2,
+                offset: 9,
+            },
+            ItemPointer {
+                block: 10,
+                offset: 1,
+            },
+            ItemPointer {
+                block: 2,
+                offset: 3,
+            },
+            ItemPointer {
+                block: 10,
+                offset: 5,
+            }, // duplicate
+            ItemPointer {
+                block: 0,
+                offset: 1,
+            },
         ],
         false,
     );
 
     // Mark block 2 as needing recheck on a subsequent insert.
-    tbm.add_tuple(ItemPointer { block: 2, offset: 7 }, true);
+    tbm.add_tuple(
+        ItemPointer {
+            block: 2,
+            offset: 7,
+        },
+        true,
+    );
 
     assert_eq!(tbm.exact_page_count(), 3);
     assert_eq!(tbm.lossy_page_count(), 0);
@@ -139,7 +163,10 @@ fn tidbitmap_lossifies_when_exceeding_work_mem() {
         );
     }
 
-    assert!(tbm.lossy_page_count() > 0, "expected some pages to degrade to lossy");
+    assert!(
+        tbm.lossy_page_count() > 0,
+        "expected some pages to degrade to lossy"
+    );
     assert_eq!(tbm.total_page_count(), 20);
     assert_eq!(
         tbm.exact_page_count() + tbm.lossy_page_count(),
@@ -163,9 +190,18 @@ fn tidbitmap_union_and_intersect_exact_and_lossy() {
     let mut a = TIDBitmap::new(DEFAULT_WORK_MEM);
     a.add_tuples(
         &[
-            ItemPointer { block: 1, offset: 1 },
-            ItemPointer { block: 1, offset: 2 },
-            ItemPointer { block: 2, offset: 3 },
+            ItemPointer {
+                block: 1,
+                offset: 1,
+            },
+            ItemPointer {
+                block: 1,
+                offset: 2,
+            },
+            ItemPointer {
+                block: 2,
+                offset: 3,
+            },
         ],
         false,
     );
@@ -176,10 +212,22 @@ fn tidbitmap_union_and_intersect_exact_and_lossy() {
     let mut b = TIDBitmap::new(DEFAULT_WORK_MEM);
     b.add_tuples(
         &[
-            ItemPointer { block: 1, offset: 2 },
-            ItemPointer { block: 1, offset: 4 },
-            ItemPointer { block: 3, offset: 5 },
-            ItemPointer { block: 5, offset: 1 },
+            ItemPointer {
+                block: 1,
+                offset: 2,
+            },
+            ItemPointer {
+                block: 1,
+                offset: 4,
+            },
+            ItemPointer {
+                block: 3,
+                offset: 5,
+            },
+            ItemPointer {
+                block: 5,
+                offset: 1,
+            },
         ],
         false,
     );
@@ -356,7 +404,9 @@ fn bitmap_heap_scan_lossy_mode_rechecks_and_matches_exact() {
         .unwrap();
 
     assert_eq!(rows.len(), 8);
-    assert!(rows.iter().all(|t| t.recheck && t.data.starts_with(b"MATCH")));
+    assert!(rows
+        .iter()
+        .all(|t| t.recheck && t.data.starts_with(b"MATCH")));
 
     let stats = scan.stats();
     assert_eq!(stats.exact_blocks_visited, 0);
@@ -454,7 +504,10 @@ fn multi_index_bitmap_and_and_or_query() {
     b_and.intersect(&b_sr);
 
     let tam = TableAccessMethod::new(&bpm);
-    let and_rows = tam.bitmap_heap_scan(heap_rel, &b_and).collect_all().unwrap();
+    let and_rows = tam
+        .bitmap_heap_scan(heap_rel, &b_and)
+        .collect_all()
+        .unwrap();
     let expected_and: Vec<ItemPointer> = all_tuples
         .iter()
         .filter(|(_, b)| b.starts_with(b"eng:sr:"))

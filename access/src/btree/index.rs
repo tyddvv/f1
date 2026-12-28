@@ -86,10 +86,7 @@ impl<'a> BTreeIndex<'a> {
     /// Initializes a new on-disk Lehman-Yao B-link tree at `locator`:
     /// - Block `0`: metapage (`BTP_META`)
     /// - Block `1`: initial empty root leaf page (`BTP_LEAF | BTP_ROOT`)
-    pub fn create(
-        bpm: &'a BufferPoolManager,
-        locator: RelFileLocator,
-    ) -> Result<Self, BTreeError> {
+    pub fn create(bpm: &'a BufferPoolManager, locator: RelFileLocator) -> Result<Self, BTreeError> {
         let dm = bpm.disk_manager();
         if !dm.exists(locator, ForkNumber::Main) {
             dm.create_relation(locator, ForkNumber::Main)
@@ -176,9 +173,9 @@ impl<'a> BTreeIndex<'a> {
         // right via `btpo_next` with PostgreSQL `_bt_moveright` left-to-right
         // lock coupling if concurrent splits moved `target` past this page's high key.
         let mut cur_blk = leaf_blk;
-        let mut cur_buf = self
-            .bpm
-            .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
+        let mut cur_buf =
+            self.bpm
+                .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
         let mut cur_guard = self.bpm.blocks().write(cur_buf);
 
         loop {
@@ -231,11 +228,7 @@ impl<'a> BTreeIndex<'a> {
                     }
                     // Propagate `(split_key -> right_blk)` into the parent level.
                     self.insert_into_parent(
-                        &mut stack,
-                        left_blk,
-                        left_level,
-                        split_key,
-                        right_blk,
+                        &mut stack, left_blk, left_level, split_key, right_blk,
                     )?;
                     self.adjust_num_tuples(1)?;
                     return Ok(());
@@ -258,9 +251,9 @@ impl<'a> BTreeIndex<'a> {
             return Ok(results);
         }
 
-        let mut cur_buf = self
-            .bpm
-            .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
+        let mut cur_buf =
+            self.bpm
+                .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
         let mut cur_guard = self.bpm.blocks().read(cur_buf);
 
         loop {
@@ -327,9 +320,9 @@ impl<'a> BTreeIndex<'a> {
             return Ok(results);
         }
 
-        let mut cur_buf = self
-            .bpm
-            .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
+        let mut cur_buf =
+            self.bpm
+                .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
         let mut cur_guard = self.bpm.blocks().read(cur_buf);
 
         loop {
@@ -352,11 +345,9 @@ impl<'a> BTreeIndex<'a> {
 
             if let Some(blk) = next_blk {
                 // Shared left-to-right lock coupling across leaf siblings.
-                let next_buf = self.bpm.read_buffer(BufferTag::new(
-                    self.locator,
-                    ForkNumber::Main,
-                    blk,
-                ))?;
+                let next_buf =
+                    self.bpm
+                        .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, blk))?;
                 let next_guard = self.bpm.blocks().read(next_buf);
                 drop(cur_guard);
                 self.bpm.unpin_buffer(cur_buf, false)?;
@@ -469,8 +460,7 @@ impl<'a> BTreeIndex<'a> {
 
             let outcome = {
                 let mut guard = self.bpm.blocks().write(buf_id);
-                let mut leaf =
-                    decode_leaf_page(&guard).ok_or(BTreeError::CorruptPage(cur_blk))?;
+                let mut leaf = decode_leaf_page(&guard).ok_or(BTreeError::CorruptPage(cur_blk))?;
 
                 if let Some(hk) = &leaf.high_key {
                     if target >= *hk && leaf.opaque.btpo_next != INVALID_BLOCK {
@@ -939,11 +929,8 @@ impl<'a> BTreeIndex<'a> {
         right_child: BlockNumber,
         left_blk: BlockNumber,
     ) -> Result<InternalInsertAction, BTreeError> {
-        let pos = 1 + internal.entries[1..].partition_point(|e| {
-            e.key
-                .as_ref()
-                .is_some_and(|existing| existing < sep_key)
-        });
+        let pos = 1 + internal.entries[1..]
+            .partition_point(|e| e.key.as_ref().is_some_and(|existing| existing < sep_key));
         internal
             .entries
             .insert(pos, InternalEntry::separator(sep_key.clone(), right_child));
@@ -1044,9 +1031,9 @@ impl<'a> BTreeIndex<'a> {
 
     fn allocate_page(&self, page: Page) -> Result<BlockNumber, BTreeError> {
         let _guard = self.extend_lock.acquire_exclusive();
-        let (tag, buf_id) =
-            self.bpm
-                .extend_relation(self.locator, ForkNumber::Main, page, None)?;
+        let (tag, buf_id) = self
+            .bpm
+            .extend_relation(self.locator, ForkNumber::Main, page, None)?;
         self.bpm.unpin_buffer(buf_id, true)?;
         Ok(tag.block_num)
     }

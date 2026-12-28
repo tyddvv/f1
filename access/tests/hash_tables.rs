@@ -80,7 +80,10 @@ fn simplehash_robin_hood_and_backward_shift_deletion() {
     assert_eq!(map.len(), 150);
 
     for i in 350..500u32 {
-        assert_eq!(map.get(&i).map(String::as_str), Some(format!("val-{i}").as_str()));
+        assert_eq!(
+            map.get(&i).map(String::as_str),
+            Some(format!("val-{i}").as_str())
+        );
     }
 
     // Re-insert deleted keys with new values.
@@ -89,7 +92,10 @@ fn simplehash_robin_hood_and_backward_shift_deletion() {
     }
     assert_eq!(map.len(), 500);
     for i in 0..350u32 {
-        assert_eq!(map.get(&i).map(String::as_str), Some(format!("new-{i}").as_str()));
+        assert_eq!(
+            map.get(&i).map(String::as_str),
+            Some(format!("new-{i}").as_str())
+        );
     }
 }
 
@@ -285,7 +291,12 @@ fn on_disk_hash_index_splits_overflows_deletes_and_persists() {
         }
 
         // Must have allocated at least one overflow page beyond block 0 (meta) + blocks 1,2 (buckets).
-        assert!(bpm.disk_manager().nblocks(ovfl_locator, disk_manager::ForkNumber::Main).unwrap() > 3);
+        assert!(
+            bpm.disk_manager()
+                .nblocks(ovfl_locator, disk_manager::ForkNumber::Main)
+                .unwrap()
+                > 3
+        );
 
         for i in 0..1300u32 {
             let key = format!("ovfl-key-{i}");
