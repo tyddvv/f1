@@ -18,6 +18,7 @@
 //!   entire index.
 
 use buffer::{BufferError, BufferPoolManager, BufferTag};
+use common::sync::{LWLock, LWLockTranche};
 use disk_manager::{
     BlockNumber, ForkNumber, ItemPointer, Page, PageError, RelFileLocator, BLCKSZ, PAGE_HEADER_SIZE,
 };
@@ -151,9 +152,16 @@ pub struct HashMetaData {
 }
 
 /// On-disk Linear Hashing index backed by [`BufferPoolManager`].
+///
+/// Uses PostgreSQL's [`LWLock`] latching discipline:
+/// - `meta_lock` (`LW_SHARED` for concurrent searches, `LW_EXCLUSIVE` for
+///   bucket splits and metapage updates).
+/// - Per-page `BufferContent` [`LWLock`]s via [`buffer::BufferBlocks`] with
+///   overflow-chain lock coupling on scans.
 pub struct HashIndex<'a> {
     bpm: &'a BufferPoolManager,
     locator: RelFileLocator,
+    meta_lock: LWLock,
 }
 
 impl<'a> HashIndex<'a> {
@@ -193,7 +201,11 @@ impl<'a> HashIndex<'a> {
             bpm.unpin_buffer(buf_id, true)?;
         }
 
-        Ok(Self { bpm, locator })
+        Ok(Self {
+            bpm,
+            locator,
+            meta_lock: LWLock::new(LWLockTranche::Custom("HashMeta")),
+        })
     }
 
     /// Opens an existing hash index at `locator` (validates `HASH_MAGIC`).
@@ -201,9 +213,18 @@ impl<'a> HashIndex<'a> {
         bpm: &'a BufferPoolManager,
         locator: RelFileLocator,
     ) -> Result<Self, HashIndexError> {
-        let index = Self { bpm, locator };
+        let index = Self {
+            bpm,
+            locator,
+            meta_lock: LWLock::new(LWLockTranche::Custom("HashMeta")),
+        };
         let _ = index.read_meta()?;
         Ok(index)
+    }
+
+    /// Returns a reference to the hash index metapage/split [`LWLock`].
+    pub fn meta_latch(&self) -> &LWLock {
+        &self.meta_lock
     }
 
     /// Reads the current metapage metadata snapshot.
@@ -223,6 +244,7 @@ impl<'a> HashIndex<'a> {
     /// split if the fill factor is exceeded.
     pub fn insert(&self, key: &[u8], ctid: ItemPointer) -> Result<(), HashIndexError> {
         let hash = hash_key_u32(key);
+        let _meta_guard = self.meta_lock.acquire_exclusive();
         let mut meta = self.read_meta()?;
         let bucket = hash_to_bucket(hash, meta.max_bucket, meta.low_mask, meta.high_mask);
         let primary_blk = meta.bucket_blocks[bucket as usize];
@@ -243,29 +265,55 @@ impl<'a> HashIndex<'a> {
 
     /// Searches the bucket chain for `key`, returning all candidate heap
     /// [`ItemPointer`]s whose stored 32-bit hash code matches `hash32(key)`.
+    ///
+    /// Acquires `meta_lock` in `LW_SHARED` mode and walks overflow chains with
+    /// per-page `BufferContent` `LW_SHARED` lock coupling.
     pub fn search(&self, key: &[u8]) -> Result<Vec<ItemPointer>, HashIndexError> {
         let hash = hash_key_u32(key);
+        let _meta_guard = self.meta_lock.acquire_shared();
         let meta = self.read_meta()?;
         let bucket = hash_to_bucket(hash, meta.max_bucket, meta.low_mask, meta.high_mask);
-        let mut cur_blk = meta.bucket_blocks[bucket as usize];
+        let primary_blk = meta.bucket_blocks[bucket as usize];
         let mut results = Vec::new();
 
-        while cur_blk != INVALID_BLOCK {
-            let tag = BufferTag::new(self.locator, ForkNumber::Main, cur_blk);
-            let buf_id = self.bpm.read_buffer(tag)?;
-            let next_blk = {
-                let guard = self.bpm.blocks().read(buf_id);
-                for (_, bytes) in guard.items() {
-                    if let Some((entry_hash, ctid)) = decode_index_tuple(bytes) {
-                        if entry_hash == hash {
-                            results.push(ctid);
-                        }
+        if primary_blk == INVALID_BLOCK {
+            return Ok(results);
+        }
+
+        let mut cur_buf = self.bpm.read_buffer(BufferTag::new(
+            self.locator,
+            ForkNumber::Main,
+            primary_blk,
+        ))?;
+        let mut cur_guard = self.bpm.blocks().read(cur_buf);
+
+        loop {
+            for (_, bytes) in cur_guard.items() {
+                if let Some((entry_hash, ctid)) = decode_index_tuple(bytes) {
+                    if entry_hash == hash {
+                        results.push(ctid);
                     }
                 }
-                read_opaque(&guard).next_blkno
-            };
-            self.bpm.unpin_buffer(buf_id, false)?;
-            cur_blk = next_blk;
+            }
+            let next_blk = read_opaque(&cur_guard).next_blkno;
+            if next_blk == INVALID_BLOCK {
+                drop(cur_guard);
+                self.bpm.unpin_buffer(cur_buf, false)?;
+                break;
+            }
+
+            // Lock coupling along the overflow chain: acquire next page's
+            // BufferContent LWLock before releasing the current page's latch.
+            let next_buf = self.bpm.read_buffer(BufferTag::new(
+                self.locator,
+                ForkNumber::Main,
+                next_blk,
+            ))?;
+            let next_guard = self.bpm.blocks().read(next_buf);
+            drop(cur_guard);
+            self.bpm.unpin_buffer(cur_buf, false)?;
+            cur_buf = next_buf;
+            cur_guard = next_guard;
         }
 
         Ok(results)
@@ -276,6 +324,7 @@ impl<'a> HashIndex<'a> {
     /// Returns `Ok(true)` if the entry was found and marked dead.
     pub fn delete(&self, key: &[u8], ctid: ItemPointer) -> Result<bool, HashIndexError> {
         let hash = hash_key_u32(key);
+        let _meta_guard = self.meta_lock.acquire_exclusive();
         let mut meta = self.read_meta()?;
         let bucket = hash_to_bucket(hash, meta.max_bucket, meta.low_mask, meta.high_mask);
         let mut cur_blk = meta.bucket_blocks[bucket as usize];

@@ -2,13 +2,14 @@
 //!
 //! Mirrors `src/backend/lib/dshash.c` (Dynamic Shared-Memory Hash Table):
 //! - Splits the key space across [`DSHASH_NUM_PARTITIONS`] (`128`) independent
-//!   `RwLock`-protected partitions so concurrent readers/writers on different
-//!   keys do not contend on a single global lock.
+//!   128-byte padded PostgreSQL [`LWLockPadded`] partitions so concurrent
+//!   readers/writers on different keys do not contend on a single global lock.
 //! - Unlike fixed-size shared `dynahash`, each partition dynamically doubles
 //!   its chained bucket array whenever its load factor exceeds
 //!   [`DSHASH_MAX_LOAD_FACTOR`], enabling lock-scoped growth without stopping
 //!   the whole table.
 
+use common::sync::{LWLock, LWLockPadded, LWLockTranche};
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::RwLock;
@@ -106,11 +107,18 @@ impl<K: Eq, V> Partition<K, V> {
     }
 }
 
+struct PartitionSlot<K, V> {
+    latch: LWLockPadded,
+    data: RwLock<Partition<K, V>>,
+}
+
 /// Concurrent partitioned dynamic hash table (`dshash.c`).
 ///
-/// Safe to share across threads via `Arc<DsHash<K, V>>`.
+/// Safe to share across threads via `Arc<DsHash<K, V>>`. Each of the 128
+/// partitions is guarded by its own cache-line padded PostgreSQL [`LWLockPadded`]
+/// (`LW_SHARED` for lookups, `LW_EXCLUSIVE` for inserts, deletes, and resizes).
 pub struct DsHash<K, V> {
-    partitions: Vec<RwLock<Partition<K, V>>>,
+    partitions: Vec<PartitionSlot<K, V>>,
 }
 
 impl<K: Eq + Hash, V> Default for DsHash<K, V> {
@@ -121,11 +129,14 @@ impl<K: Eq + Hash, V> Default for DsHash<K, V> {
 
 impl<K: Eq + Hash, V> DsHash<K, V> {
     /// Creates a new concurrent partitioned hash table with
-    /// [`DSHASH_NUM_PARTITIONS`] lock partitions.
+    /// [`DSHASH_NUM_PARTITIONS`] [`LWLockPadded`] lock partitions.
     pub fn new() -> Self {
         let mut partitions = Vec::with_capacity(DSHASH_NUM_PARTITIONS);
         for _ in 0..DSHASH_NUM_PARTITIONS {
-            partitions.push(RwLock::new(Partition::new(INITIAL_BUCKETS_PER_PARTITION)));
+            partitions.push(PartitionSlot {
+                latch: LWLockPadded::new(LWLockTranche::Custom("DsHashPartition")),
+                data: RwLock::new(Partition::new(INITIAL_BUCKETS_PER_PARTITION)),
+            });
         }
         Self { partitions }
     }
@@ -135,49 +146,51 @@ impl<K: Eq + Hash, V> DsHash<K, V> {
         self.partitions.len()
     }
 
-    /// Inserts `(key, value)` under the target partition's exclusive write lock.
+    /// Returns a reference to partition `part`'s PostgreSQL [`LWLock`] (for
+    /// telemetry and diagnostics).
+    pub fn partition_latch(&self, part: usize) -> &LWLock {
+        &self.partitions[part].latch
+    }
+
+    /// Inserts `(key, value)` under the target partition's exclusive [`LWLock`].
     pub fn insert(&self, key: K, value: V) -> Option<V> {
         let hash = Self::hash_key(&key);
-        let part = Self::partition_for_hash(hash);
-        let mut guard = self.partitions[part]
-            .write()
-            .expect("DsHash partition lock poisoned");
+        let slot = &self.partitions[Self::partition_for_hash(hash)];
+        let _lw = slot.latch.acquire_exclusive();
+        let mut guard = slot.data.write().expect("DsHash partition lock poisoned");
         guard.insert(hash, key, value)
     }
 
-    /// Looks up `key` under the target partition's shared read lock, returning
+    /// Looks up `key` under the target partition's shared [`LWLock`], returning
     /// a cloned copy of the value (`dshash_find`).
     pub fn get_cloned(&self, key: &K) -> Option<V>
     where
         V: Clone,
     {
         let hash = Self::hash_key(key);
-        let part = Self::partition_for_hash(hash);
-        let guard = self.partitions[part]
-            .read()
-            .expect("DsHash partition lock poisoned");
+        let slot = &self.partitions[Self::partition_for_hash(hash)];
+        let _lw = slot.latch.acquire_shared();
+        let guard = slot.data.read().expect("DsHash partition lock poisoned");
         guard.get(hash, key).cloned()
     }
 
     /// Runs a read-only closure `f` on the value for `key` while holding only
-    /// the target partition's shared read lock (avoids cloning `V`).
+    /// the target partition's shared [`LWLock`] (avoids cloning `V`).
     pub fn with_value<R>(&self, key: &K, f: impl FnOnce(&V) -> R) -> Option<R> {
         let hash = Self::hash_key(key);
-        let part = Self::partition_for_hash(hash);
-        let guard = self.partitions[part]
-            .read()
-            .expect("DsHash partition lock poisoned");
+        let slot = &self.partitions[Self::partition_for_hash(hash)];
+        let _lw = slot.latch.acquire_shared();
+        let guard = slot.data.read().expect("DsHash partition lock poisoned");
         guard.get(hash, key).map(f)
     }
 
-    /// Removes `key` under the target partition's exclusive write lock
+    /// Removes `key` under the target partition's exclusive [`LWLock`]
     /// (`dshash_delete_key`).
     pub fn remove(&self, key: &K) -> Option<V> {
         let hash = Self::hash_key(key);
-        let part = Self::partition_for_hash(hash);
-        let mut guard = self.partitions[part]
-            .write()
-            .expect("DsHash partition lock poisoned");
+        let slot = &self.partitions[Self::partition_for_hash(hash)];
+        let _lw = slot.latch.acquire_exclusive();
+        let mut guard = slot.data.write().expect("DsHash partition lock poisoned");
         guard.remove(hash, key)
     }
 
@@ -185,7 +198,10 @@ impl<K: Eq + Hash, V> DsHash<K, V> {
     pub fn len(&self) -> usize {
         self.partitions
             .iter()
-            .map(|p| p.read().expect("DsHash partition lock poisoned").len)
+            .map(|slot| {
+                let _lw = slot.latch.acquire_shared();
+                slot.data.read().expect("DsHash partition lock poisoned").len
+            })
             .sum()
     }
 
@@ -198,8 +214,10 @@ impl<K: Eq + Hash, V> DsHash<K, V> {
     pub fn total_buckets(&self) -> usize {
         self.partitions
             .iter()
-            .map(|p| {
-                p.read()
+            .map(|slot| {
+                let _lw = slot.latch.acquire_shared();
+                slot.data
+                    .read()
                     .expect("DsHash partition lock poisoned")
                     .buckets
                     .len()

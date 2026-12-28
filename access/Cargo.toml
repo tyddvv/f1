@@ -8,6 +8,7 @@ description = "Table and index access methods (heap scans, inserts, B-tree) over
 
 [dependencies]
 buffer = { path = "../buffer" }
+common = { path = "../common" }
 disk_manager = { package = "disk_manager", path = "../storage" }
 
 [lints]
