@@ -24,9 +24,9 @@ use crate::btree::page::{
     BTREE_VERSION, INVALID_BLOCK, MAX_KEY_SIZE,
 };
 use buffer::{BufferError, BufferPoolManager, BufferTag};
+use common::sync::{LWLock, LWLockTranche};
 use disk_manager::{BlockNumber, ForkNumber, ItemPointer, Page, RelFileLocator};
 use std::fmt;
-use std::sync::Mutex;
 
 /// Errors returned by [`BTreeIndex`] operations.
 #[derive(Debug)]
@@ -68,12 +68,18 @@ impl From<BufferError> for BTreeError {
 }
 
 /// On-disk Lehman-Yao B-link tree index backed by [`BufferPoolManager`].
+///
+/// Uses PostgreSQL's `nbtree` latching discipline:
+/// - Per-page `BufferContent` [`LWLock`]s via [`buffer::BufferBlocks`]
+///   (`LW_SHARED` during lock-free descent and scans, `LW_EXCLUSIVE` on leaf
+///   mutations and splits, with left-to-right lock coupling across `btpo_next`).
+/// - `extend_lock` [`LWLock`] serializing relation extension during page splits.
 pub struct BTreeIndex<'a> {
     bpm: &'a BufferPoolManager,
     locator: RelFileLocator,
     /// Serializes relation extension (`extend_relation`) so concurrent splits
     /// always allocate distinct block numbers.
-    extend_lock: Mutex<()>,
+    extend_lock: LWLock,
 }
 
 impl<'a> BTreeIndex<'a> {
@@ -118,7 +124,7 @@ impl<'a> BTreeIndex<'a> {
         Ok(Self {
             bpm,
             locator,
-            extend_lock: Mutex::new(()),
+            extend_lock: LWLock::new(LWLockTranche::Custom("BTreeExtension")),
         })
     }
 
@@ -127,10 +133,15 @@ impl<'a> BTreeIndex<'a> {
         let index = Self {
             bpm,
             locator,
-            extend_lock: Mutex::new(()),
+            extend_lock: LWLock::new(LWLockTranche::Custom("BTreeExtension")),
         };
         let _ = index.read_meta()?;
         Ok(index)
+    }
+
+    /// Returns a reference to the relation-extension [`LWLock`].
+    pub fn extension_latch(&self) -> &LWLock {
+        &self.extend_lock
     }
 
     /// Reads a consistent snapshot of the metapage (Block 0).
@@ -161,41 +172,48 @@ impl<'a> BTreeIndex<'a> {
         let target = CompositeKey::new(key.to_vec(), ctid);
         let (leaf_blk, mut stack) = self.descend_to_leaf(&target)?;
 
-        // Acquire write lock on the candidate leaf, moving right via `btpo_next`
-        // if concurrent splits moved `target` past this page's high key.
+        // Acquire exclusive BufferContent LWLock on the candidate leaf, moving
+        // right via `btpo_next` with PostgreSQL `_bt_moveright` left-to-right
+        // lock coupling if concurrent splits moved `target` past this page's high key.
         let mut cur_blk = leaf_blk;
+        let mut cur_buf = self
+            .bpm
+            .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
+        let mut cur_guard = self.bpm.blocks().write(cur_buf);
+
         loop {
-            let tag = BufferTag::new(self.locator, ForkNumber::Main, cur_blk);
-            let buf_id = self.bpm.read_buffer(tag)?;
+            let mut leaf = decode_leaf_page(&cur_guard).ok_or(BTreeError::CorruptPage(cur_blk))?;
 
-            let action = {
-                let mut guard = self.bpm.blocks().write(buf_id);
-                let mut leaf =
-                    decode_leaf_page(&guard).ok_or(BTreeError::CorruptPage(cur_blk))?;
-
-                // Lehman-Yao move-right check.
-                if let Some(hk) = &leaf.high_key {
-                    if target >= *hk && leaf.opaque.btpo_next != INVALID_BLOCK {
-                        LeafInsertAction::MoveRight(leaf.opaque.btpo_next)
-                    } else {
-                        self.apply_leaf_insert(&mut guard, &mut leaf, &target, cur_blk)?
-                    }
-                } else {
-                    self.apply_leaf_insert(&mut guard, &mut leaf, &target, cur_blk)?
+            // Lehman-Yao move-right check with exclusive lock coupling:
+            // acquire right sibling's LWLock BEFORE releasing current page's LWLock.
+            if let Some(hk) = &leaf.high_key {
+                if target >= *hk && leaf.opaque.btpo_next != INVALID_BLOCK {
+                    let next_blk = leaf.opaque.btpo_next;
+                    let next_buf = self.bpm.read_buffer(BufferTag::new(
+                        self.locator,
+                        ForkNumber::Main,
+                        next_blk,
+                    ))?;
+                    let next_guard = self.bpm.blocks().write(next_buf);
+                    drop(cur_guard);
+                    self.bpm.unpin_buffer(cur_buf, false)?;
+                    cur_blk = next_blk;
+                    cur_buf = next_buf;
+                    cur_guard = next_guard;
+                    continue;
                 }
-            };
+            }
+
+            let action = self.apply_leaf_insert(&mut cur_guard, &mut leaf, &target, cur_blk)?;
+            drop(cur_guard);
 
             match action {
-                LeafInsertAction::MoveRight(next_blk) => {
-                    self.bpm.unpin_buffer(buf_id, false)?;
-                    cur_blk = next_blk;
-                }
                 LeafInsertAction::AlreadyExists => {
-                    self.bpm.unpin_buffer(buf_id, false)?;
+                    self.bpm.unpin_buffer(cur_buf, false)?;
                     return Ok(());
                 }
                 LeafInsertAction::Inserted => {
-                    self.bpm.unpin_buffer(buf_id, true)?;
+                    self.bpm.unpin_buffer(cur_buf, true)?;
                     self.adjust_num_tuples(1)?;
                     return Ok(());
                 }
@@ -206,7 +224,7 @@ impl<'a> BTreeIndex<'a> {
                     old_right_blk,
                     split_key,
                 } => {
-                    self.bpm.unpin_buffer(buf_id, true)?;
+                    self.bpm.unpin_buffer(cur_buf, true)?;
                     // Update `old_right.btpo_prev = right_blk` if there was a right sibling.
                     if old_right_blk != INVALID_BLOCK {
                         self.update_prev_link(old_right_blk, right_blk)?;
@@ -229,36 +247,53 @@ impl<'a> BTreeIndex<'a> {
     /// Searches for all heap [`ItemPointer`]s matching `key` exactly.
     ///
     /// Uses lock-free Lehman-Yao descent (no parent locks held) and follows
-    /// `btpo_next` across leaf boundaries when duplicate keys span pages.
+    /// `btpo_next` across leaf boundaries with shared `BufferContent` [`LWLock`]
+    /// lock coupling when duplicate keys span pages.
     pub fn search(&self, key: &[u8]) -> Result<Vec<ItemPointer>, BTreeError> {
         let lower = CompositeKey::lower_bound(key);
         let (mut cur_blk, _) = self.descend_to_leaf(&lower)?;
         let mut results = Vec::new();
 
-        while cur_blk != INVALID_BLOCK {
-            let tag = BufferTag::new(self.locator, ForkNumber::Main, cur_blk);
-            let buf_id = self.bpm.read_buffer(tag)?;
+        if cur_blk == INVALID_BLOCK {
+            return Ok(results);
+        }
 
-            let next_action = {
-                let guard = self.bpm.blocks().read(buf_id);
-                let leaf = decode_leaf_page(&guard).ok_or(BTreeError::CorruptPage(cur_blk))?;
+        let mut cur_buf = self
+            .bpm
+            .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
+        let mut cur_guard = self.bpm.blocks().read(cur_buf);
 
-                // Move right if concurrent splits pushed `lower` past high key.
-                if let Some(hk) = &leaf.high_key {
-                    if lower >= *hk && leaf.opaque.btpo_next != INVALID_BLOCK {
-                        Some(leaf.opaque.btpo_next)
-                    } else {
-                        collect_matching_on_leaf(&leaf, key, &mut results)
-                    }
+        loop {
+            let leaf = decode_leaf_page(&cur_guard).ok_or(BTreeError::CorruptPage(cur_blk))?;
+
+            // Move right if concurrent splits pushed `lower` past high key.
+            let next_action = if let Some(hk) = &leaf.high_key {
+                if lower >= *hk && leaf.opaque.btpo_next != INVALID_BLOCK {
+                    Some(leaf.opaque.btpo_next)
                 } else {
                     collect_matching_on_leaf(&leaf, key, &mut results)
                 }
+            } else {
+                collect_matching_on_leaf(&leaf, key, &mut results)
             };
 
-            self.bpm.unpin_buffer(buf_id, false)?;
-            match next_action {
-                Some(next_blk) => cur_blk = next_blk,
-                None => break,
+            if let Some(next_blk) = next_action {
+                // Shared left-to-right lock coupling across leaf siblings.
+                let next_buf = self.bpm.read_buffer(BufferTag::new(
+                    self.locator,
+                    ForkNumber::Main,
+                    next_blk,
+                ))?;
+                let next_guard = self.bpm.blocks().read(next_buf);
+                drop(cur_guard);
+                self.bpm.unpin_buffer(cur_buf, false)?;
+                cur_blk = next_blk;
+                cur_buf = next_buf;
+                cur_guard = next_guard;
+            } else {
+                drop(cur_guard);
+                self.bpm.unpin_buffer(cur_buf, false)?;
+                break;
             }
         }
 
@@ -266,7 +301,8 @@ impl<'a> BTreeIndex<'a> {
     }
 
     /// Performs an inclusive forward range scan over `[start, end]`, returning
-    /// `(key, ctid)` pairs in ascending `(key, ctid)` order.
+    /// `(key, ctid)` pairs in ascending `(key, ctid)` order using shared
+    /// `BufferContent` [`LWLock`] lock coupling along `btpo_next`.
     ///
     /// Passing `None` for `start` scans from the beginning of the index;
     /// passing `None` for `end` scans through the end of the index.
@@ -287,34 +323,50 @@ impl<'a> BTreeIndex<'a> {
         };
 
         let mut results = Vec::new();
-        while cur_blk != INVALID_BLOCK {
-            let tag = BufferTag::new(self.locator, ForkNumber::Main, cur_blk);
-            let buf_id = self.bpm.read_buffer(tag)?;
+        if cur_blk == INVALID_BLOCK {
+            return Ok(results);
+        }
 
-            let next_blk = {
-                let guard = self.bpm.blocks().read(buf_id);
-                let leaf = decode_leaf_page(&guard).ok_or(BTreeError::CorruptPage(cur_blk))?;
+        let mut cur_buf = self
+            .bpm
+            .read_buffer(BufferTag::new(self.locator, ForkNumber::Main, cur_blk))?;
+        let mut cur_guard = self.bpm.blocks().read(cur_buf);
 
-                if let Some(s) = start {
-                    let lower = CompositeKey::lower_bound(s);
-                    if let Some(hk) = &leaf.high_key {
-                        if lower >= *hk && leaf.opaque.btpo_next != INVALID_BLOCK {
-                            Some(leaf.opaque.btpo_next)
-                        } else {
-                            collect_range_forward(&leaf, start, end, &mut results)
-                        }
+        loop {
+            let leaf = decode_leaf_page(&cur_guard).ok_or(BTreeError::CorruptPage(cur_blk))?;
+
+            let next_blk = if let Some(s) = start {
+                let lower = CompositeKey::lower_bound(s);
+                if let Some(hk) = &leaf.high_key {
+                    if lower >= *hk && leaf.opaque.btpo_next != INVALID_BLOCK {
+                        Some(leaf.opaque.btpo_next)
                     } else {
                         collect_range_forward(&leaf, start, end, &mut results)
                     }
                 } else {
                     collect_range_forward(&leaf, start, end, &mut results)
                 }
+            } else {
+                collect_range_forward(&leaf, start, end, &mut results)
             };
 
-            self.bpm.unpin_buffer(buf_id, false)?;
-            match next_blk {
-                Some(blk) => cur_blk = blk,
-                None => break,
+            if let Some(blk) = next_blk {
+                // Shared left-to-right lock coupling across leaf siblings.
+                let next_buf = self.bpm.read_buffer(BufferTag::new(
+                    self.locator,
+                    ForkNumber::Main,
+                    blk,
+                ))?;
+                let next_guard = self.bpm.blocks().read(next_buf);
+                drop(cur_guard);
+                self.bpm.unpin_buffer(cur_buf, false)?;
+                cur_blk = blk;
+                cur_buf = next_buf;
+                cur_guard = next_guard;
+            } else {
+                drop(cur_guard);
+                self.bpm.unpin_buffer(cur_buf, false)?;
+                break;
             }
         }
 
@@ -987,7 +1039,7 @@ impl<'a> BTreeIndex<'a> {
     }
 
     fn allocate_page(&self, page: Page) -> Result<BlockNumber, BTreeError> {
-        let _guard = self.extend_lock.lock().expect("extend lock poisoned");
+        let _guard = self.extend_lock.acquire_exclusive();
         let (tag, buf_id) =
             self.bpm
                 .extend_relation(self.locator, ForkNumber::Main, page, None)?;
@@ -1053,7 +1105,6 @@ enum LevelSearchStep {
 }
 
 enum LeafInsertAction {
-    MoveRight(BlockNumber),
     AlreadyExists,
     Inserted,
     Split {
