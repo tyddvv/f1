@@ -23,12 +23,14 @@
 
 pub mod adapters;
 pub mod pipeline;
+pub mod scans;
 
 pub use adapters::{
     AggOperator, HashJoinOperator, IndexNestLoopOperator, MergeJoinOperator, NestLoopOperator,
     SortKeySpec, SortOperator,
 };
 pub use pipeline::{BitmapHeapScanOperator, Filter, Limit, Materialize, Project, ValuesScan};
+pub use scans::{IndexOnlyScanOperator, IndexScanOperator, IndexScanStats, SeqScanOperator};
 
 use crate::agg::AggValue;
 use std::io;
