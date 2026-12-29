@@ -30,7 +30,10 @@ pub use adapters::{
     SortKeySpec, SortOperator,
 };
 pub use pipeline::{BitmapHeapScanOperator, Filter, Limit, Materialize, Project, ValuesScan};
-pub use scans::{IndexOnlyScanOperator, IndexScanOperator, IndexScanStats, SeqScanOperator};
+pub use scans::{
+    BrinScanOperator, IndexOnlyScanOperator, IndexScanOperator, IndexScanStats,
+    ParallelSeqScanOperator, ParallelSeqScanStats, SeqScanOperator,
+};
 
 use crate::agg::AggValue;
 use std::io;

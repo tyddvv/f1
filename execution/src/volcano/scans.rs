@@ -9,11 +9,13 @@ use crate::agg::decode_row;
 use crate::volcano::pipeline::{RowDecoder, TuplePredicate};
 use crate::volcano::{Operator, Tuple};
 use access::{
-    BTreeIndex, BloomIndex, HashIndex, HeapRelation, HeapSeqScan, ItemPointer, SeqScanStats,
-    TableAccessMethod,
+    BTreeIndex, BitmapHeapScan, BloomIndex, BrinIndex, BrinPredicate, BrinScanStats, HashIndex,
+    HeapRelation, HeapSeqScan, ItemPointer, SeqScanStats, TableAccessMethod, DEFAULT_WORK_MEM,
 };
 use std::collections::VecDeque;
 use std::io;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 /// Key decoder converting an index key byte slice into a [`Tuple`] for
 /// [`IndexOnlyScanOperator`].
@@ -496,5 +498,306 @@ impl Operator for IndexOnlyScanOperator<'_> {
 
     fn name(&self) -> &'static str {
         "IndexOnlyScan"
+    }
+}
+
+/// Thread-safe row decoder for [`ParallelSeqScanOperator`].
+pub type SyncRowDecoder = Box<dyn Fn(&[u8]) -> io::Result<Tuple> + Send + Sync>;
+
+/// Thread-safe pushed-down filter predicate for [`ParallelSeqScanOperator`].
+pub type SyncTuplePredicate = Box<dyn Fn(&[crate::agg::AggValue]) -> bool + Send + Sync>;
+
+/// Execution telemetry for [`ParallelSeqScanOperator`].
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub struct ParallelSeqScanStats {
+    /// Number of worker threads launched.
+    pub workers_used: usize,
+    /// Total blocks in the heap relation.
+    pub total_blocks: u32,
+    /// Total blocks visited across all workers.
+    pub blocks_visited: usize,
+    /// Total live tuples decoded across all workers (before filter).
+    pub tuples_scanned: usize,
+    /// Total tuples returned after pushed-down filter evaluation.
+    pub tuples_returned: usize,
+}
+
+/// PostgreSQL-style Parallel Sequential Scan + Gather Volcano operator
+/// (`Parallel Seq Scan` + `nodeGather.c`).
+///
+/// Spawns `num_workers` threads sharing a lock-free
+/// [`access::ParallelSeqScanState`] block allocator
+/// (`table_block_parallelscan_nextpage`) over [`TableAccessMethod`]. Each
+/// worker claims disjoint block chunks, reads pages concurrently through the
+/// shared buffer pool, decodes tuples, and evaluates any pushed-down filter
+/// predicate in parallel before returning results to the Gather coordinator.
+pub struct ParallelSeqScanOperator<'a> {
+    access: &'a TableAccessMethod<'a>,
+    relation: HeapRelation,
+    num_workers: usize,
+    chunk_size: u32,
+    decoder: SyncRowDecoder,
+    filter: Option<SyncTuplePredicate>,
+    gathered: VecDeque<Tuple>,
+    is_open: bool,
+    stats: ParallelSeqScanStats,
+}
+
+impl<'a> ParallelSeqScanOperator<'a> {
+    /// Creates a [`ParallelSeqScanOperator`] scanning `relation` across
+    /// `num_workers` worker threads (clamped to at least `1`).
+    pub fn new(
+        access: &'a TableAccessMethod<'a>,
+        relation: HeapRelation,
+        num_workers: usize,
+    ) -> Self {
+        Self {
+            access,
+            relation,
+            num_workers: num_workers.max(1),
+            chunk_size: 1,
+            decoder: Box::new(decode_row),
+            filter: None,
+            gathered: VecDeque::new(),
+            is_open: false,
+            stats: ParallelSeqScanStats::default(),
+        }
+    }
+
+    /// Configures how many contiguous heap blocks each worker claims per
+    /// atomic `fetch_add` (defaults to `1`).
+    #[must_use]
+    pub fn with_chunk_size(mut self, chunk_size: u32) -> Self {
+        self.chunk_size = chunk_size.max(1);
+        self
+    }
+
+    /// Pushes a filter predicate down into the parallel workers so filtering
+    /// runs concurrently across threads before gathering results.
+    #[must_use]
+    pub fn with_filter<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&[crate::agg::AggValue]) -> bool + Send + Sync + 'static,
+    {
+        self.filter = Some(Box::new(predicate));
+        self
+    }
+
+    /// Overrides the raw-bytes-to-[`Tuple`] decoder.
+    #[must_use]
+    pub fn with_decoder<F>(mut self, decoder: F) -> Self
+    where
+        F: Fn(&[u8]) -> io::Result<Tuple> + Send + Sync + 'static,
+    {
+        self.decoder = Box::new(decoder);
+        self
+    }
+
+    /// Returns execution statistics from the most recent scan.
+    pub fn stats(&self) -> ParallelSeqScanStats {
+        self.stats
+    }
+}
+
+impl Operator for ParallelSeqScanOperator<'_> {
+    fn open(&mut self) -> io::Result<()> {
+        let state = self
+            .access
+            .parallel_seq_scan_state(self.relation, self.chunk_size)
+            .map_err(|err| io::Error::other(err.to_string()))?;
+
+        let total_blocks = state.total_blocks();
+        let workers = self.num_workers.min(total_blocks.max(1) as usize);
+        let tuples_scanned = AtomicUsize::new(0);
+
+        let access = self.access;
+        let relation = self.relation;
+        let decoder = &self.decoder;
+        let filter = &self.filter;
+        let state_ref = &state;
+        let scanned_ref = &tuples_scanned;
+
+        let worker_results: Vec<io::Result<Vec<Tuple>>> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for _ in 0..workers {
+                handles.push(scope.spawn(move || -> io::Result<Vec<Tuple>> {
+                    let mut local = Vec::new();
+                    while let Some((start, end)) = state_ref.claim_next_chunk() {
+                        for blk in start..end {
+                            let heap_tuples = access
+                                .scan_block(relation, blk, None)
+                                .map_err(|err| io::Error::other(err.to_string()))?;
+                            scanned_ref.fetch_add(heap_tuples.len(), Ordering::Relaxed);
+                            for ht in heap_tuples {
+                                let tuple = decoder(&ht.data)?;
+                                if filter.as_ref().is_none_or(|pred| pred(&tuple)) {
+                                    local.push(tuple);
+                                }
+                            }
+                        }
+                    }
+                    Ok(local)
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| {
+                    h.join()
+                        .map_err(|_| io::Error::other("parallel seq scan worker panicked"))?
+                })
+                .collect()
+        });
+
+        self.gathered.clear();
+        for res in worker_results {
+            for tuple in res? {
+                self.gathered.push_back(tuple);
+            }
+        }
+
+        self.stats = ParallelSeqScanStats {
+            workers_used: workers,
+            total_blocks,
+            blocks_visited: state.blocks_claimed(),
+            tuples_scanned: tuples_scanned.load(Ordering::Relaxed),
+            tuples_returned: self.gathered.len(),
+        };
+        self.is_open = true;
+        Ok(())
+    }
+
+    fn next(&mut self) -> io::Result<Option<Tuple>> {
+        if !self.is_open {
+            return Err(io::Error::other(
+                "ParallelSeqScanOperator::next called before open",
+            ));
+        }
+        Ok(self.gathered.pop_front())
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        self.is_open = false;
+        self.gathered.clear();
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "ParallelSeqScan"
+    }
+}
+
+/// PostgreSQL-style BRIN Data-Skipping Scan Volcano operator
+/// (`Bitmap Index Scan` on [`BrinIndex`] + `Bitmap Heap Scan` with recheck).
+///
+/// Prunes non-matching block ranges via [`BrinIndex::bitmap_scan`] (`bringetbitmap`)
+/// and only reads candidate heap pages via [`BitmapHeapScan`], rechecking each
+/// decoded tuple against `recheck_filter`.
+pub struct BrinScanOperator<'a> {
+    access: &'a TableAccessMethod<'a>,
+    relation: HeapRelation,
+    index: &'a BrinIndex,
+    predicate: BrinPredicate<'a>,
+    decoder: RowDecoder,
+    recheck_filter: Option<TuplePredicate>,
+    scan: Option<BitmapHeapScan<'a>>,
+    brin_stats: BrinScanStats,
+    tuples_returned: usize,
+}
+
+impl<'a> BrinScanOperator<'a> {
+    /// Creates a [`BrinScanOperator`] evaluating `predicate` against `index`.
+    pub fn new(
+        access: &'a TableAccessMethod<'a>,
+        relation: HeapRelation,
+        index: &'a BrinIndex,
+        predicate: BrinPredicate<'a>,
+    ) -> Self {
+        Self {
+            access,
+            relation,
+            index,
+            predicate,
+            decoder: Box::new(decode_row),
+            recheck_filter: None,
+            scan: None,
+            brin_stats: BrinScanStats::default(),
+            tuples_returned: 0,
+        }
+    }
+
+    /// Attaches the exact tuple recheck predicate evaluated on tuples from
+    /// non-skipped block ranges.
+    #[must_use]
+    pub fn with_recheck_filter<F>(mut self, predicate: F) -> Self
+    where
+        F: Fn(&[crate::agg::AggValue]) -> bool + 'static,
+    {
+        self.recheck_filter = Some(Box::new(predicate));
+        self
+    }
+
+    /// Overrides the raw-bytes-to-[`Tuple`] decoder.
+    #[must_use]
+    pub fn with_decoder<F>(mut self, decoder: F) -> Self
+    where
+        F: Fn(&[u8]) -> io::Result<Tuple> + 'static,
+    {
+        self.decoder = Box::new(decoder);
+        self
+    }
+
+    /// Returns BRIN zone-map pruning statistics (`ranges_skipped`,
+    /// `blocks_skipped`, etc.).
+    pub fn brin_stats(&self) -> BrinScanStats {
+        self.brin_stats
+    }
+
+    /// Returns total tuples yielded after recheck filtering.
+    pub fn tuples_returned(&self) -> usize {
+        self.tuples_returned
+    }
+}
+
+impl Operator for BrinScanOperator<'_> {
+    fn open(&mut self) -> io::Result<()> {
+        let (tbm, stats) = self.index.bitmap_scan(&self.predicate, DEFAULT_WORK_MEM);
+        self.brin_stats = stats;
+        self.tuples_returned = 0;
+        self.scan = Some(self.access.bitmap_heap_scan(self.relation, &tbm));
+        Ok(())
+    }
+
+    fn next(&mut self) -> io::Result<Option<Tuple>> {
+        let Some(scan) = self.scan.as_mut() else {
+            return Err(io::Error::other(
+                "BrinScanOperator::next called before open",
+            ));
+        };
+
+        loop {
+            let next_raw = scan
+                .next_tuple()
+                .map_err(|err| io::Error::other(err.to_string()))?;
+            let Some(heap_tuple) = next_raw else {
+                return Ok(None);
+            };
+            let decoded = (self.decoder)(&heap_tuple.data)?;
+            if let Some(recheck) = &self.recheck_filter {
+                if !recheck(&decoded) {
+                    continue;
+                }
+            }
+            self.tuples_returned += 1;
+            return Ok(Some(decoded));
+        }
+    }
+
+    fn close(&mut self) -> io::Result<()> {
+        self.scan = None;
+        Ok(())
+    }
+
+    fn name(&self) -> &'static str {
+        "BrinScan"
     }
 }
