@@ -565,6 +565,15 @@ fn hash_join_grow_guard_and_empty_side_padding() {
         1,
         "grow_enabled guard must prevent pointless batch doubling on identical hashes"
     );
+    assert!(
+        skew_hj.stats().bnl_chunks > 0,
+        "oversized single key must spill into chunked BNL passes"
+    );
+    assert!(
+        skew_hj.stats().peak_mem_bytes <= 512,
+        "BNL chunking must keep peak memory bounded near work_mem, got {}",
+        skew_hj.stats().peak_mem_bytes
+    );
 
     // Empty outer / empty inner edge cases with explicit column widths.
     let non_empty = vec![vec![AggValue::Int64(1), AggValue::Text("x".into())]];
@@ -656,5 +665,133 @@ fn join_output_pipelines_directly_into_agg_node() {
         ]
     );
 
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hash_join_resplits_oversized_spilled_batches_in_phase3() {
+    let dir = temp_dir("hj_phase3_resplit");
+
+    // 500 distinct keys with tight 512 B work_mem guarantees spilled batches
+    // `b >= 1` still exceed work_mem when reloaded in Phase 3 and must re-split.
+    let inner: Vec<Vec<AggValue>> = (0..500i64)
+        .map(|i| vec![AggValue::Int64(i), AggValue::Text(format!("in_{i:04}"))])
+        .collect();
+    let outer: Vec<Vec<AggValue>> = (0..600i64)
+        .map(|i| {
+            vec![
+                AggValue::Int64((i * 3) % 550),
+                AggValue::Text(format!("out_{i:04}")),
+            ]
+        })
+        .collect();
+
+    let keys = JoinKeySpec::single(0, 0);
+    for join_type in [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::Semi,
+        JoinType::Anti,
+    ] {
+        let mut hj = HashJoinNode::new(join_type, keys.clone(), 512, dir.clone());
+        let actual = sorted_rows(hj.execute(outer.clone(), inner.clone()).unwrap());
+        let stats = hj.stats();
+        assert!(
+            stats.batch_resplits > 0,
+            "expected Phase-3 spilled-batch re-splits for {join_type:?}, got {stats:?}"
+        );
+
+        let mut ref_mj = MergeJoinNode::new(
+            join_type,
+            keys.clone(),
+            1024 * 1024,
+            false,
+            false,
+            dir.clone(),
+        );
+        let expected = sorted_rows(ref_mj.execute(outer.clone(), inner.clone()).unwrap());
+        assert_eq!(
+            actual, expected,
+            "Phase-3 re-split mismatch for {join_type:?}"
+        );
+    }
+
+    let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
+    assert_eq!(leftovers.len(), 0);
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn hash_join_oversized_single_key_uses_chunked_bnl_across_all_join_types() {
+    let dir = temp_dir("hj_single_key_bnl");
+
+    // 80 inner rows sharing the exact same key (42) + 20 distinct keys.
+    let mut inner: Vec<Vec<AggValue>> = (0..80i64)
+        .map(|i| vec![AggValue::Int64(42), AggValue::Int64(i)])
+        .collect();
+    for i in 100..120i64 {
+        inner.push(vec![AggValue::Int64(i), AggValue::Int64(i)]);
+    }
+
+    // Outer rows testing early-chunk match, late-chunk-only match, filter-miss on all
+    // chunks, distinct-key match, and unmatched keys.
+    let outer = vec![
+        vec![AggValue::Int64(42), AggValue::Int64(0)], // matches inner.val >= 0 (all chunks)
+        vec![AggValue::Int64(42), AggValue::Int64(70)], // matches only late chunk (70..80)
+        vec![AggValue::Int64(42), AggValue::Int64(999)], // fails filter on every chunk
+        vec![AggValue::Int64(105), AggValue::Int64(100)],
+        vec![AggValue::Int64(110), AggValue::Int64(200)],
+        vec![AggValue::Int64(200), AggValue::Int64(0)],
+        vec![AggValue::Null, AggValue::Int64(0)],
+    ];
+
+    let keys = JoinKeySpec::single(0, 0);
+    // Filter: inner.val >= outer.min_val
+    let make_filter = || {
+        |o: &[AggValue], i: &[AggValue]| match (&o[1], &i[1]) {
+            (AggValue::Int64(min_v), AggValue::Int64(v)) => v >= min_v,
+            _ => false,
+        }
+    };
+
+    for join_type in [
+        JoinType::Inner,
+        JoinType::Left,
+        JoinType::Right,
+        JoinType::Full,
+        JoinType::Semi,
+        JoinType::Anti,
+    ] {
+        let mut hj =
+            HashJoinNode::new(join_type, keys.clone(), 512, dir.clone()).with_filter(make_filter());
+        let actual = sorted_rows(hj.execute(outer.clone(), inner.clone()).unwrap());
+        let stats = hj.stats();
+        assert!(
+            stats.bnl_chunks > 0,
+            "expected chunked BNL fallback for oversized key 42 ({join_type:?})"
+        );
+        assert!(
+            stats.peak_mem_bytes <= 1024,
+            "expected peak_mem_bytes bounded near work_mem, got {}",
+            stats.peak_mem_bytes
+        );
+
+        let mut ref_mj = MergeJoinNode::new(
+            join_type,
+            keys.clone(),
+            1024 * 1024,
+            false,
+            false,
+            dir.clone(),
+        )
+        .with_filter(make_filter());
+        let expected = sorted_rows(ref_mj.execute(outer.clone(), inner.clone()).unwrap());
+        assert_eq!(actual, expected, "BNL fallback mismatch for {join_type:?}");
+    }
+
+    let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
+    assert_eq!(leftovers.len(), 0);
     let _ = fs::remove_dir_all(&dir);
 }
