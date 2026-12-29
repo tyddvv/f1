@@ -34,7 +34,7 @@ fn agg_plain_handles_empty_input_and_all_aggregate_functions() {
     // Empty table: SQL requires 1 output row with COUNT=0 and SUM/AVG/MIN/MAX=NULL.
     let empty_out = plain.execute(Vec::<Vec<AggValue>>::new()).unwrap();
     assert_eq!(empty_out.len(), 1);
-    assert!(empty_out[0].group_keys.is_empty());
+    assert_eq!(empty_out[0].group_keys.len(), 0);
     assert_eq!(
         empty_out[0].values,
         vec![
@@ -182,8 +182,9 @@ fn agg_hashed_matches_group_aggregate_with_pg13_disk_spilling() {
 
     // Verify all temporary `.spill` files were removed automatically.
     let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
-    assert!(
-        leftovers.is_empty(),
+    assert_eq!(
+        leftovers.len(),
+        0,
         "expected all spill files cleaned up, found {leftovers:?}"
     );
 

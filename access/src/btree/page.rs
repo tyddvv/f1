@@ -364,7 +364,7 @@ impl DecodedInternalPage {
     /// Finds the rightmost separator key `<= target` (or `entries[0]`, the
     /// `-infinity` downlink, if `target` is smaller than all separators).
     pub fn find_child(&self, target: &CompositeKey) -> BlockNumber {
-        debug_assert!(!self.entries.is_empty());
+        debug_assert_ne!(self.entries.len(), 0);
         // `entries[1..]` all have `Some(key)` in strictly ascending order.
         let pos = self.entries[1..].partition_point(|e| {
             e.key

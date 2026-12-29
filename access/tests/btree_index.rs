@@ -169,7 +169,7 @@ fn btree_multi_level_splits_range_scans_and_persistence() {
         for i in 0..count {
             let found = tree.search(&make_key(i)).unwrap();
             if i % 3 == 0 {
-                assert!(found.is_empty(), "deleted key {i} should not be found");
+                assert_eq!(found.len(), 0, "deleted key {i} should not be found");
             } else {
                 let expected = ItemPointer {
                     block: i / 10,

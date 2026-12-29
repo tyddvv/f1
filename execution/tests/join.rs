@@ -461,8 +461,9 @@ fn merge_join_presorted_mark_restore_and_external_sort_spill() {
 
     // Verify all temporary sort subdirectories were cleaned up.
     let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
-    assert!(
-        leftovers.is_empty(),
+    assert_eq!(
+        leftovers.len(),
+        0,
         "expected temp dir cleaned up, found {leftovers:?}"
     );
 
@@ -537,8 +538,9 @@ fn hash_join_hybrid_spilling_skew_buckets_grow_guard_and_empty_sides() {
 
     // Verify zero temporary spill files left behind.
     let leftovers: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
-    assert!(
-        leftovers.is_empty(),
+    assert_eq!(
+        leftovers.len(),
+        0,
         "expected spill files cleaned up, found {leftovers:?}"
     );
     let _ = fs::remove_dir_all(&dir);

@@ -27,7 +27,7 @@ fn pg_qsort_handles_edge_cases_duplicates_and_presorted_inputs() {
     // Empty and small (< 7) arrays.
     let mut empty: Vec<i32> = vec![];
     pg_qsort(&mut empty);
-    assert!(empty.is_empty());
+    assert_eq!(empty.len(), 0);
 
     let mut small = vec![5, 2, 4, 1, 3];
     pg_qsort(&mut small);
@@ -231,8 +231,9 @@ fn tuplesort_external_k_way_merge_spills_runs_and_cleans_up_tapes() {
 
     // Verify LogicalTapeSet::drop deleted all temporary `.tape` files.
     let remaining_tapes: Vec<_> = fs::read_dir(&dir).unwrap().filter_map(Result::ok).collect();
-    assert!(
-        remaining_tapes.is_empty(),
+    assert_eq!(
+        remaining_tapes.len(),
+        0,
         "expected all tape files cleaned up on drop, found {remaining_tapes:?}"
     );
 
@@ -386,7 +387,7 @@ fn key_normalization_orders_typed_and_composite_columns() {
             (sal, SortDirection::Desc, NullsOrder::NullsFirst),
         ];
         // Also verify normalize_composite_key matches put_typed_tuple directly.
-        assert!(!normalize_composite_key(&cols).is_empty());
+        assert_ne!(normalize_composite_key(&cols).len(), 0);
         sort.put_typed_tuple(&cols, name.as_bytes().to_vec())
             .unwrap();
     }

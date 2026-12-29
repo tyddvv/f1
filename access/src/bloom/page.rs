@@ -192,8 +192,13 @@ impl BloomOptions {
             )));
         }
         let max_bits = self.signature_bits();
-        for col in 0..usize::from(self.num_cols) {
-            let b = usize::from(self.bits[col]);
+        for (col, &bits) in self
+            .bits
+            .iter()
+            .take(usize::from(self.num_cols))
+            .enumerate()
+        {
+            let b = usize::from(bits);
             if b == 0 || b > max_bits {
                 return Err(BloomPageError::InvalidOptions(format!(
                     "bits[{col}] must be in 1..={max_bits}, got {b}"

@@ -301,7 +301,7 @@ fn bloom_index_bulk_vacuum_and_page_recycling() {
     let meta_after_vac = idx.read_meta().unwrap();
     let pages_before_reinsert = meta_after_vac.total_pages;
     assert_eq!(meta_after_vac.num_tuples, 800);
-    assert!(!meta_after_vac.not_full_pages.is_empty());
+    assert_ne!(meta_after_vac.not_full_pages.len(), 0);
 
     // Reinserting 100 tuples must reuse recycled pages instead of allocating new blocks.
     for r in 0..100u32 {

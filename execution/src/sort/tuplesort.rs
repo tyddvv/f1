@@ -298,7 +298,7 @@ impl Tuplesort {
             SortTuple {
                 datum1: 0,
                 is_null: key.is_none(),
-                key: key.map(<[u8]>::to_vec).unwrap_or_default(),
+                key: key.map_or_default(<[u8]>::to_vec),
                 payload,
             }
         };
