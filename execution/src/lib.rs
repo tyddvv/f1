@@ -6,9 +6,11 @@
 pub mod agg;
 pub mod join;
 pub mod sort;
+pub mod volcano;
 
 use access::TableAccessMethod;
 use sql::PlanNode;
+use std::io;
 
 pub use agg::{
     AggFunc, AggNode, AggSpec, AggState, AggStats, AggStrategy, AggValue, GroupRow,
@@ -23,6 +25,11 @@ pub use sort::{
     abbreviate_key_bytes, normalize_composite_key, normalize_single_key, pg_qsort, pg_qsort_by,
     HyperLogLog, LogicalTapeSet, NullsOrder, SortDirection, SortKeyValue, SortMethod, SortTuple,
     TapeReader, Tuplesort, TuplesortStats,
+};
+pub use volcano::{
+    execute_plan, execute_plan_limit, AggOperator, BitmapHeapScanOperator, BoxedOperator, Filter,
+    HashJoinOperator, IndexNestLoopOperator, Limit, Materialize, MergeJoinOperator,
+    NestLoopOperator, Operator, Project, SortKeySpec, SortOperator, Tuple, ValuesScan,
 };
 
 /// Runs a physical query plan against the storage engine.
@@ -43,5 +50,15 @@ impl<'a> Executor<'a> {
             PlanNode::SeqScan { .. } => "SeqScan",
             PlanNode::Project { .. } => "Project",
         }
+    }
+
+    /// Executes a Volcano [`Operator`] tree (`open()` -> `next()` loop -> `close()`).
+    pub fn execute(&self, root: &mut dyn Operator) -> io::Result<Vec<Tuple>> {
+        execute_plan(root)
+    }
+
+    /// Executes a Volcano [`Operator`] tree pulling at most `limit` tuples.
+    pub fn execute_limit(&self, root: &mut dyn Operator, limit: usize) -> io::Result<Vec<Tuple>> {
+        execute_plan_limit(root, limit)
     }
 }
