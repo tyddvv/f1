@@ -313,7 +313,10 @@ impl<'a> BitmapHeapScan<'a> {
 /// Resolves a 1-based `offset` on `page`, following any HOT `ItemFlags::Redirect`
 /// chain up to [`MAX_REDIRECT_HOPS`]. Returns `None` for `Dead`, `Unused`, or
 /// out-of-range offsets.
-fn resolve_item_bytes(page: &Page, mut offset: OffsetNumber) -> Option<(OffsetNumber, &[u8])> {
+pub(crate) fn resolve_item_bytes(
+    page: &Page,
+    mut offset: OffsetNumber,
+) -> Option<(OffsetNumber, &[u8])> {
     for _ in 0..MAX_REDIRECT_HOPS {
         let id = page.item_id(offset)?;
         match id.lp_flags {

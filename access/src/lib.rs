@@ -8,8 +8,8 @@ pub mod bloom;
 pub mod btree;
 pub mod hash;
 
-use buffer::{AsyncIoEngine, BufferPoolManager};
-use disk_manager::RelFileLocator;
+use buffer::{AsyncIoEngine, BufferError, BufferPoolManager, BufferTag};
+use disk_manager::{ForkNumber, ItemPointer, RelFileLocator};
 
 pub use bitmap::{
     bitmap_index_scan_bloom_eq, bitmap_index_scan_btree_eq, bitmap_index_scan_btree_range,
@@ -65,5 +65,63 @@ impl<'a> TableAccessMethod<'a> {
         lookahead: usize,
     ) -> BitmapHeapScan<'a> {
         BitmapHeapScan::with_prefetch(self.buffer_pool, relation, bitmap, engine, lookahead)
+    }
+
+    /// Fetches a single live heap tuple at `ctid` from `relation`, following
+    /// any HOT redirect chain and returning `Ok(None)` if the slot is unused
+    /// or dead (`heap_fetch`).
+    pub fn fetch_tuple(
+        &self,
+        relation: HeapRelation,
+        ctid: ItemPointer,
+    ) -> Result<Option<Vec<u8>>, BufferError> {
+        let tag = BufferTag::new(relation.locator, ForkNumber::Main, ctid.block);
+        let buf_id = self.buffer_pool.read_buffer(tag)?;
+        let result = {
+            let guard = self.buffer_pool.blocks().read(buf_id);
+            bitmap::scan::resolve_item_bytes(&guard, ctid.offset).map(|(_, bytes)| bytes.to_vec())
+        };
+        self.buffer_pool.unpin_buffer(buf_id, false)?;
+        Ok(result)
+    }
+
+    /// Probes a [`BTreeIndex`] for exact `key` matches and fetches all
+    /// corresponding live heap tuples from `relation`.
+    pub fn btree_index_lookup(
+        &self,
+        index: &BTreeIndex<'_>,
+        relation: HeapRelation,
+        key: &[u8],
+    ) -> Result<Vec<Vec<u8>>, BTreeError> {
+        let tids = index.search(key)?;
+        let mut rows = Vec::with_capacity(tids.len());
+        for ctid in tids {
+            if let Some(bytes) = self.fetch_tuple(relation, ctid)? {
+                rows.push(bytes);
+            }
+        }
+        Ok(rows)
+    }
+
+    /// Probes a [`HashIndex`] for `key` and fetches all candidate live heap
+    /// tuples from `relation`.
+    ///
+    /// Because PostgreSQL hash indexes store only 32-bit hash codes, callers
+    /// must recheck the decoded tuple against the exact join key to filter out
+    /// hash collisions.
+    pub fn hash_index_lookup(
+        &self,
+        index: &HashIndex<'_>,
+        relation: HeapRelation,
+        key: &[u8],
+    ) -> Result<Vec<Vec<u8>>, HashIndexError> {
+        let tids = index.search(key)?;
+        let mut rows = Vec::with_capacity(tids.len());
+        for ctid in tids {
+            if let Some(bytes) = self.fetch_tuple(relation, ctid)? {
+                rows.push(bytes);
+            }
+        }
+        Ok(rows)
     }
 }
