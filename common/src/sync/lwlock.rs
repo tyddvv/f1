@@ -294,11 +294,17 @@ impl LWLock {
     /// Atomically updates flag bits and clears `LW_FLAG_LOCKED`
     /// (`LWLockWaitListUnlock`).
     fn wait_list_unlock(&self, set_mask: u32, clear_mask: u32) {
-        let _ = self
-            .state
-            .fetch_update(Ordering::Release, Ordering::Relaxed, |s| {
-                Some((s | set_mask) & !(LW_FLAG_LOCKED | clear_mask))
-            });
+        let mut cur = self.state.load(Ordering::Relaxed);
+        loop {
+            let next = (cur | set_mask) & !(LW_FLAG_LOCKED | clear_mask);
+            match self
+                .state
+                .compare_exchange_weak(cur, next, Ordering::Release, Ordering::Relaxed)
+            {
+                Ok(_) => return,
+                Err(actual) => cur = actual,
+            }
+        }
     }
 
     /// Appends `proc` to the wait queue under `LW_FLAG_LOCKED` (`LWLockQueueSelf`).
