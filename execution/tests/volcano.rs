@@ -2,18 +2,19 @@
 //! model (`open` / `next` / `close` / `rescan`).
 
 use access::{
-    BTreeIndex, BloomIndex, BloomOptions, HashIndex, HeapRelation, TIDBitmap, TableAccessMethod,
+    BTreeIndex, BloomIndex, BloomOptions, BrinIndex, BrinPredicate, HashIndex, HeapRelation,
+    TIDBitmap, TableAccessMethod,
 };
 use buffer::BufferPoolManager;
 use disk_manager::{DiskManager, ForkNumber, ItemPointer, Page, RelFileLocator};
-use execution::agg::encode_row;
+use execution::agg::{decode_row, encode_row};
 use execution::{
     encode_join_key, execute_plan, execute_plan_limit, normalize_join_key, AggFunc, AggNode,
-    AggOperator, AggSpec, AggValue, BitmapHeapScanOperator, Executor, Filter, FnIndexProbe,
-    HashJoinNode, HashJoinOperator, IndexNestLoopOperator, IndexOnlyScanOperator,
+    AggOperator, AggSpec, AggValue, BitmapHeapScanOperator, BrinScanOperator, Executor, Filter,
+    FnIndexProbe, HashJoinNode, HashJoinOperator, IndexNestLoopOperator, IndexOnlyScanOperator,
     IndexScanOperator, JoinKeySpec, JoinType, Limit, Materialize, MergeJoinNode, MergeJoinOperator,
-    NestLoopOperator, NullsOrder, Operator, Project, SeqScanOperator, SortDirection, SortKeySpec,
-    SortOperator, Tuple, ValuesScan,
+    NestLoopOperator, NullsOrder, Operator, ParallelSeqScanOperator, Project, SeqScanOperator,
+    SortDirection, SortKeySpec, SortOperator, Tuple, ValuesScan,
 };
 use std::cell::Cell;
 use std::fs;
@@ -742,6 +743,249 @@ fn index_scan_and_index_only_scan_operators_work_over_btree_hash_and_bloom() {
     assert_eq!(idx_only.stats().tuples_returned, 3);
 
     // Verify zero leaked buffer pins.
+    for desc in bpm.descs() {
+        assert_eq!(desc.refcount(), 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn brin_data_skipping_skips_non_matching_block_ranges() {
+    let dir = temp_dir("brin_skip");
+    let dm = DiskManager::new(&dir);
+    let bpm = BufferPoolManager::new(dm, 64);
+
+    let locator = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 300,
+    };
+    bpm.disk_manager()
+        .create_relation(locator, ForkNumber::Main)
+        .unwrap();
+    let relation = HeapRelation { locator };
+
+    // 20 pages x 10 monotonically increasing timestamps = 200 rows (0..200).
+    for blk in 0..20i64 {
+        let mut page = Page::new();
+        for slot in 0..10i64 {
+            let ts = blk * 10 + slot;
+            let bytes = encode_row(&[AggValue::Int64(ts), AggValue::Text(format!("ev_{ts}"))]);
+            page.add_item(&bytes).unwrap();
+        }
+        let (_, buf_id) = bpm
+            .extend_relation(locator, ForkNumber::Main, page, None)
+            .unwrap();
+        bpm.unpin_buffer(buf_id, true).unwrap();
+    }
+    bpm.flush_all().unwrap();
+
+    let access = TableAccessMethod::new(&bpm);
+    let executor = Executor::new(&access);
+
+    // Build BRIN index with pages_per_range = 2 -> 10 ranges of 20 rows each.
+    let brin = BrinIndex::build_from_heap(&access, relation, 2, |raw| {
+        let row = decode_row(raw).ok()?;
+        match row.first()? {
+            AggValue::Null => None,
+            v => Some(normalize_join_key(std::slice::from_ref(v))),
+        }
+    })
+    .unwrap();
+    assert_eq!(brin.ranges().len(), 10);
+
+    // Query ts BETWEEN 85 AND 94 -> falls strictly inside range 4 (blocks 8..10, ts 80..99).
+    let low = normalize_join_key(&[AggValue::Int64(85)]);
+    let high = normalize_join_key(&[AggValue::Int64(94)]);
+    let mut brin_scan = BrinScanOperator::new(
+        &access,
+        relation,
+        &brin,
+        BrinPredicate::Between {
+            low: &low,
+            high: &high,
+        },
+    )
+    .with_recheck_filter(
+        |row| matches!(row.first(), Some(AggValue::Int64(v)) if (85..=94).contains(v)),
+    );
+
+    let rows = executor.execute(&mut brin_scan).unwrap();
+    assert_eq!(rows.len(), 10);
+    assert_eq!(brin_scan.brin_stats().ranges_total, 10);
+    assert_eq!(brin_scan.brin_stats().ranges_matched, 1);
+    assert_eq!(brin_scan.brin_stats().ranges_skipped, 9);
+    assert_eq!(brin_scan.brin_stats().blocks_matched, 2);
+    assert_eq!(brin_scan.brin_stats().blocks_skipped, 18);
+
+    // Verify zero leaked buffer pins.
+    for desc in bpm.descs() {
+        assert_eq!(desc.refcount(), 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cluster_by_btree_physically_reorders_heap_and_enables_brin_skipping() {
+    let dir = temp_dir("cluster_brin");
+    let dm = DiskManager::new(&dir);
+    let bpm = BufferPoolManager::new(dm, 64);
+
+    let unclustered_loc = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 400,
+    };
+    let btree_loc = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 401,
+    };
+    let clustered_loc = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 402,
+    };
+
+    bpm.disk_manager()
+        .create_relation(unclustered_loc, ForkNumber::Main)
+        .unwrap();
+    let unclustered = HeapRelation {
+        locator: unclustered_loc,
+    };
+    let btree = BTreeIndex::create(&bpm, btree_loc).unwrap();
+
+    // Insert 120 rows with scrambled keys across 12 pages (every page has both low & high keys!).
+    // Use ~600-byte padding so ~10 rows fill a heap page during CLUSTER as well.
+    let pad = "p".repeat(600);
+    for blk in 0..12i64 {
+        let mut page = Page::new();
+        for slot in 0..10i64 {
+            let key = slot * 12 + blk; // Interleaved across all 12 pages!
+            let bytes = encode_row(&[AggValue::Int64(key), AggValue::Text(pad.clone())]);
+            let offset = page.add_item(&bytes).unwrap();
+            let ctid = ItemPointer {
+                block: u32::try_from(blk).unwrap(),
+                offset,
+            };
+            btree
+                .insert(&normalize_join_key(&[AggValue::Int64(key)]), ctid)
+                .unwrap();
+        }
+        let (_, buf_id) = bpm
+            .extend_relation(unclustered_loc, ForkNumber::Main, page, None)
+            .unwrap();
+        bpm.unpin_buffer(buf_id, true).unwrap();
+    }
+    bpm.flush_all().unwrap();
+
+    let access = TableAccessMethod::new(&bpm);
+    let executor = Executor::new(&access);
+
+    let key_50 = normalize_join_key(&[AggValue::Int64(50)]);
+
+    // Before CLUSTER: every page spans ~0..119, so BRIN cannot skip ANY range.
+    let brin_before = BrinIndex::build_from_heap(&access, unclustered, 1, |raw| {
+        let row = decode_row(raw).ok()?;
+        Some(normalize_join_key(&[row[0].clone()]))
+    })
+    .unwrap();
+    let (_, stats_before) = brin_before.bitmap_scan(&BrinPredicate::Eq(&key_50), 64 * 1024);
+    assert_eq!(stats_before.ranges_skipped, 0);
+
+    // Run CLUSTER table USING btree_index.
+    let (clustered, cluster_stats) = access
+        .cluster_by_btree(unclustered, &btree, clustered_loc)
+        .unwrap();
+    assert_eq!(cluster_stats.tuples_copied, 120);
+    assert!(cluster_stats.pages_written >= 8);
+
+    // After CLUSTER: BRIN skips almost every single page!
+    let brin_after = BrinIndex::build_from_heap(&access, clustered, 1, |raw| {
+        let row = decode_row(raw).ok()?;
+        Some(normalize_join_key(&[row[0].clone()]))
+    })
+    .unwrap();
+    let mut brin_scan =
+        BrinScanOperator::new(&access, clustered, &brin_after, BrinPredicate::Eq(&key_50))
+            .with_recheck_filter(|row| row.first() == Some(&AggValue::Int64(50)));
+    let found = executor.execute(&mut brin_scan).unwrap();
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0][0], AggValue::Int64(50));
+    assert!(
+        brin_scan.brin_stats().ranges_skipped >= 7,
+        "expected CLUSTER to allow BRIN to skip almost all pages, got {:?}",
+        brin_scan.brin_stats()
+    );
+
+    for desc in bpm.descs() {
+        assert_eq!(desc.refcount(), 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn parallel_seq_scan_operator_scans_and_filters_across_worker_threads() {
+    let dir = temp_dir("parallel_seq_scan");
+    let dm = DiskManager::new(&dir);
+    let bpm = BufferPoolManager::new(dm, 64);
+
+    let locator = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 500,
+    };
+    bpm.disk_manager()
+        .create_relation(locator, ForkNumber::Main)
+        .unwrap();
+    let relation = HeapRelation { locator };
+
+    // Populate 16 pages x 10 tuples = 160 rows (0..160).
+    for blk in 0..16i64 {
+        let mut page = Page::new();
+        for slot in 0..10i64 {
+            let id = blk * 10 + slot;
+            let bytes = encode_row(&[AggValue::Int64(id), AggValue::Text(format!("p_{id}"))]);
+            page.add_item(&bytes).unwrap();
+        }
+        let (_, buf_id) = bpm
+            .extend_relation(locator, ForkNumber::Main, page, None)
+            .unwrap();
+        bpm.unpin_buffer(buf_id, true).unwrap();
+    }
+    bpm.flush_all().unwrap();
+
+    let access = TableAccessMethod::new(&bpm);
+    let executor = Executor::new(&access);
+
+    // Parallel Seq Scan with 4 workers, chunk_size = 2, and pushed-down filter (id % 5 == 0).
+    let mut par_scan = ParallelSeqScanOperator::new(&access, relation, 4)
+        .with_chunk_size(2)
+        .with_filter(|row| matches!(row.first(), Some(AggValue::Int64(v)) if v % 5 == 0));
+    let mut rows = executor.execute(&mut par_scan).unwrap();
+
+    let stats = par_scan.stats();
+    assert_eq!(stats.workers_used, 4);
+    assert_eq!(stats.total_blocks, 16);
+    assert_eq!(stats.blocks_visited, 16);
+    assert_eq!(stats.tuples_scanned, 160);
+    assert_eq!(stats.tuples_returned, 32);
+
+    // Sort gathered output and verify exact match with expected IDs.
+    rows.sort_by(|a, b| a[0].cmp(&b[0]));
+    let ids: Vec<i64> = rows
+        .iter()
+        .map(|r| match r[0] {
+            AggValue::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    let expected: Vec<i64> = (0..160).filter(|v| v % 5 == 0).collect();
+    assert_eq!(ids, expected);
+
     for desc in bpm.descs() {
         assert_eq!(desc.refcount(), 0);
     }
