@@ -39,6 +39,8 @@ name = "execution"
 version = "0.1.0"
 dependencies = [
  "access",
+ "buffer",
+ "disk_manager",
  "sql",
 ]
 
