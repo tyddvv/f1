@@ -1,15 +1,18 @@
 //! Integration tests for the PostgreSQL-style Volcano / Iterator execution
 //! model (`open` / `next` / `close` / `rescan`).
 
-use access::{HeapRelation, TIDBitmap, TableAccessMethod};
+use access::{
+    BTreeIndex, BloomIndex, BloomOptions, HashIndex, HeapRelation, TIDBitmap, TableAccessMethod,
+};
 use buffer::BufferPoolManager;
 use disk_manager::{DiskManager, ForkNumber, ItemPointer, Page, RelFileLocator};
 use execution::agg::encode_row;
 use execution::{
-    execute_plan, execute_plan_limit, AggFunc, AggNode, AggOperator, AggSpec, AggValue,
-    BitmapHeapScanOperator, Executor, Filter, FnIndexProbe, HashJoinNode, HashJoinOperator,
-    IndexNestLoopOperator, JoinKeySpec, JoinType, Limit, Materialize, MergeJoinNode,
-    MergeJoinOperator, NestLoopOperator, NullsOrder, Operator, Project, SortDirection, SortKeySpec,
+    encode_join_key, execute_plan, execute_plan_limit, normalize_join_key, AggFunc, AggNode,
+    AggOperator, AggSpec, AggValue, BitmapHeapScanOperator, Executor, Filter, FnIndexProbe,
+    HashJoinNode, HashJoinOperator, IndexNestLoopOperator, IndexOnlyScanOperator,
+    IndexScanOperator, JoinKeySpec, JoinType, Limit, Materialize, MergeJoinNode, MergeJoinOperator,
+    NestLoopOperator, NullsOrder, Operator, Project, SeqScanOperator, SortDirection, SortKeySpec,
     SortOperator, Tuple, ValuesScan,
 };
 use std::cell::Cell;
@@ -517,6 +520,231 @@ fn bitmap_heap_scan_operator_executes_through_executor() {
             vec![AggValue::Text("gamma".into())],
         ]
     );
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn seq_scan_operator_reads_pages_lazily_with_bulkread_and_syncscan() {
+    let dir = temp_dir("seq_scan");
+    let dm = DiskManager::new(&dir);
+    let bpm = BufferPoolManager::new(dm, 16);
+    let locator = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 100,
+    };
+    bpm.disk_manager()
+        .create_relation(locator, ForkNumber::Main)
+        .unwrap();
+    let relation = HeapRelation { locator };
+
+    // Write 4 heap pages with 3 tuples each (12 tuples total).
+    let mut id = 0i64;
+    for _blk in 0..4 {
+        let mut page = Page::new();
+        for _slot in 0..3 {
+            let bytes = encode_row(&[AggValue::Int64(id), AggValue::Text(format!("row_{id}"))]);
+            page.add_item(&bytes).unwrap();
+            id += 1;
+        }
+        let (_, buf_id) = bpm
+            .extend_relation(locator, ForkNumber::Main, page, None)
+            .unwrap();
+        bpm.unpin_buffer(buf_id, true).unwrap();
+    }
+    bpm.flush_all().unwrap();
+
+    let access = TableAccessMethod::new(&bpm);
+    let executor = Executor::new(&access);
+
+    // 1. Full sequential scan with BAS_BULKREAD ring buffer.
+    let mut full_scan = SeqScanOperator::new(&access, relation).with_bulkread_strategy();
+    let all_rows = executor.execute(&mut full_scan).unwrap();
+    assert_eq!(all_rows.len(), 12);
+    assert_eq!(full_scan.stats().blocks_visited, 4);
+    assert_eq!(full_scan.stats().tuples_returned, 12);
+    assert_eq!(all_rows[0][0], AggValue::Int64(0));
+    assert_eq!(all_rows[11][0], AggValue::Int64(11));
+
+    // 2. Early termination under Limit only reads the first page!
+    let mut early_scan = SeqScanOperator::new(&access, relation);
+    let first_two = executor.execute_limit(&mut early_scan, 2).unwrap();
+    assert_eq!(first_two.len(), 2);
+    assert_eq!(
+        early_scan.stats().blocks_visited,
+        1,
+        "SeqScan under Limit(2) must not read subsequent heap pages"
+    );
+
+    // 3. Synchronized sequential scan visits all 12 tuples starting from reported block.
+    bpm.sync_scan()
+        .report_location(locator, ForkNumber::Main, 2);
+    let mut sync_scan = SeqScanOperator::new(&access, relation).with_sync_scan(true);
+    let sync_rows = executor.execute(&mut sync_scan).unwrap();
+    assert_eq!(sync_rows.len(), 12);
+    assert_eq!(sync_scan.stats().start_block, 2);
+    assert_eq!(sync_rows[0][0], AggValue::Int64(6));
+
+    // Verify zero leaked buffer pins.
+    for desc in bpm.descs() {
+        assert_eq!(desc.refcount(), 0);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+#[allow(clippy::too_many_lines)]
+fn index_scan_and_index_only_scan_operators_work_over_btree_hash_and_bloom() {
+    let dir = temp_dir("index_scans");
+    let dm = DiskManager::new(&dir);
+    let bpm = BufferPoolManager::new(dm, 64);
+
+    let heap_loc = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 200,
+    };
+    let btree_loc = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 201,
+    };
+    let hash_loc = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 202,
+    };
+    let bloom_loc = RelFileLocator {
+        spc_oid: 1663,
+        db_oid: 1,
+        rel_number: 203,
+    };
+
+    bpm.disk_manager()
+        .create_relation(heap_loc, ForkNumber::Main)
+        .unwrap();
+    let relation = HeapRelation { locator: heap_loc };
+
+    let btree = BTreeIndex::create(&bpm, btree_loc).unwrap();
+    let hash_idx = HashIndex::create(&bpm, hash_loc, 4).unwrap();
+    let bloom_idx =
+        BloomIndex::create(&bpm, bloom_loc, BloomOptions::with_defaults(2).unwrap()).unwrap();
+
+    // Populate 10 rows: [id: Int64(0..10), category: Text("even"|"odd")]
+    let mut page = Page::new();
+    let mut tids = Vec::new();
+    for i in 0..10i64 {
+        let cat = if i % 2 == 0 { "even" } else { "odd" };
+        let row = vec![AggValue::Int64(i), AggValue::Text(cat.into())];
+        let bytes = encode_row(&row);
+        let offset = page.add_item(&bytes).unwrap();
+        let ctid = ItemPointer { block: 0, offset };
+        tids.push((i, cat, ctid));
+    }
+    let (_, buf_id) = bpm
+        .extend_relation(heap_loc, ForkNumber::Main, page, None)
+        .unwrap();
+    bpm.unpin_buffer(buf_id, true).unwrap();
+
+    for (i, cat, ctid) in &tids {
+        let btree_key = normalize_join_key(&[AggValue::Int64(*i)]);
+        btree.insert(&btree_key, *ctid).unwrap();
+
+        let hash_key = encode_join_key(&[AggValue::Text((*cat).into())]);
+        hash_idx.insert(&hash_key, *ctid).unwrap();
+
+        let id_bytes = i.to_be_bytes();
+        bloom_idx
+            .insert(&[Some(id_bytes.as_slice()), Some(cat.as_bytes())], *ctid)
+            .unwrap();
+    }
+    bpm.flush_all().unwrap();
+
+    let access = TableAccessMethod::new(&bpm);
+    let executor = Executor::new(&access);
+
+    // 1. B-Tree exact match.
+    let key_5 = normalize_join_key(&[AggValue::Int64(5)]);
+    let mut eq_scan = IndexScanOperator::btree_eq(&access, relation, &btree, key_5);
+    let eq_rows = executor.execute(&mut eq_scan).unwrap();
+    assert_eq!(
+        eq_rows,
+        vec![vec![AggValue::Int64(5), AggValue::Text("odd".into())]]
+    );
+    assert_eq!(eq_scan.stats().heap_fetches, 1);
+
+    // 2. B-Tree reverse range scan [3, 7] -> descending order without Sort!
+    let k3 = normalize_join_key(&[AggValue::Int64(3)]);
+    let k7 = normalize_join_key(&[AggValue::Int64(7)]);
+    let mut rev_scan =
+        IndexScanOperator::btree_reverse_range(&access, relation, &btree, Some(k3), Some(k7));
+    let rev_rows = executor.execute(&mut rev_scan).unwrap();
+    let rev_ids: Vec<i64> = rev_rows
+        .iter()
+        .map(|r| match r[0] {
+            AggValue::Int64(v) => v,
+            _ => unreachable!(),
+        })
+        .collect();
+    assert_eq!(rev_ids, vec![7, 6, 5, 4, 3]);
+
+    // 3. Lazy heap fetching under Limit(2) over full B-Tree range scan.
+    let mut lazy_idx = IndexScanOperator::btree_range(&access, relation, &btree, None, None);
+    let top2 = executor.execute_limit(&mut lazy_idx, 2).unwrap();
+    assert_eq!(top2.len(), 2);
+    assert_eq!(lazy_idx.stats().tids_matched, 10);
+    assert_eq!(
+        lazy_idx.stats().heap_fetches,
+        2,
+        "IndexScan under Limit(2) must only fetch 2 heap tuples"
+    );
+
+    // 4. Hash index scan with recheck filter.
+    let even_key = encode_join_key(&[AggValue::Text("even".into())]);
+    let mut hash_scan = IndexScanOperator::hash_eq(&access, relation, &hash_idx, even_key)
+        .with_recheck_filter(|row| row.get(1) == Some(&AggValue::Text("even".into())));
+    let hash_rows = executor.execute(&mut hash_scan).unwrap();
+    assert_eq!(hash_rows.len(), 5);
+    assert!(hash_rows
+        .iter()
+        .all(|r| r[1] == AggValue::Text("even".into())));
+
+    // 5. Bloom index scan with recheck filter for (id=4, category="even").
+    let mut bloom_scan = IndexScanOperator::bloom_search(
+        &access,
+        relation,
+        &bloom_idx,
+        vec![(0, 4i64.to_be_bytes().to_vec()), (1, b"even".to_vec())],
+    )
+    .with_recheck_filter(|row| {
+        row.first() == Some(&AggValue::Int64(4))
+            && row.get(1) == Some(&AggValue::Text("even".into()))
+    });
+    let bloom_rows = executor.execute(&mut bloom_scan).unwrap();
+    assert_eq!(
+        bloom_rows,
+        vec![vec![AggValue::Int64(4), AggValue::Text("even".into())]]
+    );
+
+    // 6. Index-Only Scan over B-Tree with zero heap fetches.
+    let k2 = normalize_join_key(&[AggValue::Int64(2)]);
+    let k4 = normalize_join_key(&[AggValue::Int64(4)]);
+    let mut idx_only =
+        IndexOnlyScanOperator::btree_range(&btree, Some(k2), Some(k4), |key_bytes| {
+            // Decode raw normalized key as Bytes for index-only verification.
+            Ok(vec![AggValue::Bytes(key_bytes.to_vec())])
+        });
+    let only_rows = executor.execute(&mut idx_only).unwrap();
+    assert_eq!(only_rows.len(), 3);
+    assert_eq!(idx_only.stats().heap_fetches, 0);
+    assert_eq!(idx_only.stats().tuples_returned, 3);
+
+    // Verify zero leaked buffer pins.
+    for desc in bpm.descs() {
+        assert_eq!(desc.refcount(), 0);
+    }
 
     let _ = fs::remove_dir_all(&dir);
 }
