@@ -18,6 +18,7 @@ use buffer::{
 };
 use disk_manager::{BlockNumber, ForkNumber, ItemPointer};
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
 
 /// A single live heap tuple yielded by [`HeapSeqScan`].
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -191,5 +192,63 @@ impl<'a> HeapSeqScan<'a> {
 
         self.bpm.unpin_buffer(buf_id, false)?;
         Ok(true)
+    }
+}
+
+/// Shared lock-free block allocator for PostgreSQL-style Parallel Seq Scan
+/// (`table_block_parallelscan_nextpage` in `src/backend/access/table/tableam.c`).
+///
+/// Multiple worker threads call [`claim_next_chunk`](Self::claim_next_chunk)
+/// concurrently to claim disjoint `[start, end)` ranges of heap blocks without
+/// any mutex contention.
+pub struct ParallelSeqScanState {
+    relation: HeapRelation,
+    nblocks: u32,
+    chunk_size: u32,
+    next_block: AtomicU32,
+    blocks_claimed: AtomicUsize,
+}
+
+impl ParallelSeqScanState {
+    /// Creates a new shared parallel scan state over `relation` (`0..nblocks`),
+    /// handing out chunks of `chunk_size` contiguous blocks at a time.
+    pub fn new(relation: HeapRelation, nblocks: u32, chunk_size: u32) -> Self {
+        Self {
+            relation,
+            nblocks,
+            chunk_size: chunk_size.max(1),
+            next_block: AtomicU32::new(0),
+            blocks_claimed: AtomicUsize::new(0),
+        }
+    }
+
+    /// Returns the target [`HeapRelation`].
+    pub fn relation(&self) -> HeapRelation {
+        self.relation
+    }
+
+    /// Returns the total number of blocks in the relation.
+    pub fn total_blocks(&self) -> u32 {
+        self.nblocks
+    }
+
+    /// Atomically claims the next `[start, end)` range of heap blocks, or
+    /// returns `None` once all blocks have been claimed.
+    pub fn claim_next_chunk(&self) -> Option<(BlockNumber, BlockNumber)> {
+        let start = self
+            .next_block
+            .fetch_add(self.chunk_size, Ordering::Relaxed);
+        if start >= self.nblocks {
+            return None;
+        }
+        let end = start.saturating_add(self.chunk_size).min(self.nblocks);
+        self.blocks_claimed
+            .fetch_add((end - start) as usize, Ordering::Relaxed);
+        Some((start, end))
+    }
+
+    /// Returns the total number of blocks claimed across all workers so far.
+    pub fn blocks_claimed(&self) -> usize {
+        self.blocks_claimed.load(Ordering::Relaxed)
     }
 }

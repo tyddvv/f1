@@ -5,12 +5,14 @@
 
 pub mod bitmap;
 pub mod bloom;
+pub mod brin;
 pub mod btree;
+pub mod cluster;
 pub mod hash;
 pub mod seqscan;
 
-use buffer::{AsyncIoEngine, BufferError, BufferPoolManager, BufferTag};
-use disk_manager::{ForkNumber, RelFileLocator};
+use buffer::{AsyncIoEngine, BufferAccessStrategy, BufferError, BufferPoolManager, BufferTag};
+use disk_manager::{BlockNumber, ForkNumber, RelFileLocator};
 
 pub use bitmap::{
     bitmap_index_scan_bloom_eq, bitmap_index_scan_btree_eq, bitmap_index_scan_btree_range,
@@ -23,13 +25,17 @@ pub use bloom::{
     BloomIndexError, BloomMetaData, BloomOptions, BloomPageError, BloomPageOpaque, BloomSignature,
     BloomTuple, BloomVacuumStats,
 };
+pub use brin::{
+    BrinIndex, BrinPredicate, BrinRangeSummary, BrinScanStats, DEFAULT_BRIN_PAGES_PER_RANGE,
+};
 pub use btree::{BTPageOpaque, BTreeError, BTreeIndex, BTreeMetaData, CompositeKey};
+pub use cluster::{cluster_heap_by_btree, ClusterStats};
 pub use disk_manager::ItemPointer;
 pub use hash::{
     DsHash, DynaHash, HashIndex, HashIndexError, HashJoinStats, HashMetaData, HashPageOpaque,
     HybridHashJoin, JoinMatch, SimpleHash,
 };
-pub use seqscan::{HeapSeqScan, HeapTuple, SeqScanStats};
+pub use seqscan::{HeapSeqScan, HeapTuple, ParallelSeqScanState, SeqScanStats};
 
 /// Descriptor for a heap relation accessed via sequential or TID scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +55,11 @@ impl<'a> TableAccessMethod<'a> {
         Self { buffer_pool }
     }
 
+    /// Returns a reference to the underlying [`BufferPoolManager`].
+    pub fn buffer_pool(&self) -> &'a BufferPoolManager {
+        self.buffer_pool
+    }
+
     /// Starts a sequential heap scan (`Seq Scan`) over `relation`.
     pub fn seq_scan(&self, relation: HeapRelation) -> Result<HeapSeqScan<'a>, BufferError> {
         HeapSeqScan::new(self.buffer_pool, relation)
@@ -57,6 +68,59 @@ impl<'a> TableAccessMethod<'a> {
     /// Starts a synchronized sequential heap scan (`syncscan.c`) over `relation`.
     pub fn seq_scan_sync(&self, relation: HeapRelation) -> Result<HeapSeqScan<'a>, BufferError> {
         HeapSeqScan::synchronized(self.buffer_pool, relation)
+    }
+
+    /// Creates a shared [`ParallelSeqScanState`] for parallel heap scanning
+    /// across multiple worker threads (`table_block_parallelscan_nextpage`).
+    pub fn parallel_seq_scan_state(
+        &self,
+        relation: HeapRelation,
+        chunk_size: u32,
+    ) -> Result<ParallelSeqScanState, BufferError> {
+        let nblocks = self
+            .buffer_pool
+            .disk_manager()
+            .nblocks(relation.locator, ForkNumber::Main)?;
+        Ok(ParallelSeqScanState::new(relation, nblocks, chunk_size))
+    }
+
+    /// Reads all live tuples from a single heap block, immediately unpinning
+    /// the buffer frame afterward.
+    pub fn scan_block(
+        &self,
+        relation: HeapRelation,
+        blockno: BlockNumber,
+        strategy: Option<&mut BufferAccessStrategy>,
+    ) -> Result<Vec<HeapTuple>, BufferError> {
+        let tag = BufferTag::new(relation.locator, ForkNumber::Main, blockno);
+        let buf_id = self.buffer_pool.read_buffer_with_strategy(tag, strategy)?;
+        let tuples: Vec<HeapTuple> = {
+            let guard = self.buffer_pool.blocks().read(buf_id);
+            guard
+                .items()
+                .into_iter()
+                .map(|(offset, bytes)| HeapTuple {
+                    ctid: ItemPointer {
+                        block: blockno,
+                        offset,
+                    },
+                    data: bytes.to_vec(),
+                })
+                .collect()
+        };
+        self.buffer_pool.unpin_buffer(buf_id, false)?;
+        Ok(tuples)
+    }
+
+    /// Rewrites `source` in ascending `index` key order into a new heap
+    /// relation at `target_locator` (`CLUSTER table USING index`).
+    pub fn cluster_by_btree(
+        &self,
+        source: HeapRelation,
+        index: &BTreeIndex<'_>,
+        target_locator: RelFileLocator,
+    ) -> Result<(HeapRelation, ClusterStats), BTreeError> {
+        cluster_heap_by_btree(self, source, index, target_locator)
     }
 
     /// Starts a synchronous [`BitmapHeapScan`] over `relation` driven by `bitmap`.
