@@ -7,9 +7,10 @@ pub mod bitmap;
 pub mod bloom;
 pub mod btree;
 pub mod hash;
+pub mod seqscan;
 
 use buffer::{AsyncIoEngine, BufferError, BufferPoolManager, BufferTag};
-use disk_manager::{ForkNumber, ItemPointer, RelFileLocator};
+use disk_manager::{ForkNumber, RelFileLocator};
 
 pub use bitmap::{
     bitmap_index_scan_bloom_eq, bitmap_index_scan_btree_eq, bitmap_index_scan_btree_range,
@@ -23,10 +24,12 @@ pub use bloom::{
     BloomTuple, BloomVacuumStats,
 };
 pub use btree::{BTPageOpaque, BTreeError, BTreeIndex, BTreeMetaData, CompositeKey};
+pub use disk_manager::ItemPointer;
 pub use hash::{
     DsHash, DynaHash, HashIndex, HashIndexError, HashJoinStats, HashMetaData, HashPageOpaque,
     HybridHashJoin, JoinMatch, SimpleHash,
 };
+pub use seqscan::{HeapSeqScan, HeapTuple, SeqScanStats};
 
 /// Descriptor for a heap relation accessed via sequential or TID scans.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,6 +47,16 @@ impl<'a> TableAccessMethod<'a> {
     /// Creates a new table access method handle bound to `buffer_pool`.
     pub fn new(buffer_pool: &'a BufferPoolManager) -> Self {
         Self { buffer_pool }
+    }
+
+    /// Starts a sequential heap scan (`Seq Scan`) over `relation`.
+    pub fn seq_scan(&self, relation: HeapRelation) -> Result<HeapSeqScan<'a>, BufferError> {
+        HeapSeqScan::new(self.buffer_pool, relation)
+    }
+
+    /// Starts a synchronized sequential heap scan (`syncscan.c`) over `relation`.
+    pub fn seq_scan_sync(&self, relation: HeapRelation) -> Result<HeapSeqScan<'a>, BufferError> {
+        HeapSeqScan::synchronized(self.buffer_pool, relation)
     }
 
     /// Starts a synchronous [`BitmapHeapScan`] over `relation` driven by `bitmap`.
