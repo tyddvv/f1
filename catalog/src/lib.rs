@@ -1,10 +1,17 @@
-//! System catalogs storing database, table, column, and index metadata.
+//! PostgreSQL-style system catalogs (`pg_class`, `pg_attribute`, `pg_index`,
+//! `pg_statistic`, `pg_rewrite`).
+//!
+//! Used by the [`sql`](../sql) Binder (`Name -> Internal ID`), Query Rewriter
+//! (view expansion), and Cost-Based Optimizer (schema info, index metadata,
+//! and column statistics).
 
-/// Placeholder descriptor for a relation registered in the system catalog.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TableMetadata {
-    /// Relation OID.
-    pub oid: u32,
-    /// Table name.
-    pub name: String,
-}
+pub mod registry;
+pub mod schema;
+pub mod stats;
+
+pub use registry::{Catalog, CatalogError, FIRST_NORMAL_OID};
+pub use schema::{
+    AttrNumber, ColumnMeta, DataType, IndexAccessMethod, IndexMeta, Oid, TableMetadata,
+    ViewMetadata,
+};
+pub use stats::{ColumnStats, StatValue, DEFAULT_STATISTICS_TARGET};
