@@ -244,6 +244,79 @@ fn postmaster_process_per_worker_shared_buffers_and_crash_recovery() {
     );
 }
 
+#[test]
+fn postmaster_intra_query_parallel_scan_agg_and_hash_join() {
+    let mut pm = RunningPostmaster::start("intra_parallel");
+    let mut client = TestClient::connect(pm.port);
+
+    assert_eq!(
+        client.send("CREATE TABLE 30001"),
+        vec!["OK created relation 30001"]
+    );
+    assert_eq!(
+        client.send("CREATE TABLE 30002"),
+        vec!["OK created relation 30002"]
+    );
+
+    // Insert enough tuples to span multiple 8 KiB blocks so multiple forked
+    // parallel worker OS processes are spawned.
+    let pad = "p".repeat(500);
+    for i in 1..=30 {
+        let grp = if i % 2 == 0 { "sales" } else { "eng" };
+        let cmd = format!("INSERT 30001 {grp}:{}", i * 10);
+        let r = client.send(&cmd);
+        assert!(r[0].starts_with("OK ctid="), "{r:?}");
+
+        let join_cmd = format!("INSERT 30002 k{i}:v{i}_{pad}");
+        let jr = client.send(&join_cmd);
+        assert!(jr[0].starts_with("OK ctid="), "{jr:?}");
+    }
+    assert_eq!(
+        client.send("CREATE TABLE 30003"),
+        vec!["OK created relation 30003"]
+    );
+    for i in 16..=45 {
+        let cmd = format!("INSERT 30003 k{i}:m{i}_{pad}");
+        let r = client.send(&cmd);
+        assert!(r[0].starts_with("OK ctid="), "{r:?}");
+    }
+
+    // 1. PSCAN across forked OS workers
+    let pscan = client.send("PSCAN 30002 3 k20:");
+    let pscan_summary = pscan.last().expect("pscan summary");
+    assert!(pscan_summary.starts_with("OK rows=1 "), "{pscan:?}");
+    let workers: usize = parse_kv(pscan_summary, "workers").parse().expect("workers");
+    assert!(
+        workers >= 2,
+        "expected >= 2 forked parallel workers: {pscan:?}"
+    );
+
+    // 2. PAGG 2-phase partial/finalize parallel aggregation
+    let pagg = client.send("PAGG 30001 2");
+    let pagg_text = pagg.join("\n");
+    assert!(
+        pagg_text.contains("group=eng count=15 sum=2250"),
+        "{pagg_text}"
+    );
+    assert!(
+        pagg_text.contains("group=sales count=15 sum=2400"),
+        "{pagg_text}"
+    );
+
+    // 3. PJOIN barrier-synchronized shared parallel hash join (keys 16..=30 -> 15 matches)
+    let pjoin = client.send("PJOIN 30002 30003 3");
+    let pjoin_summary = pjoin.last().expect("pjoin summary");
+    assert!(pjoin_summary.starts_with("OK rows=15 "), "{pjoin:?}");
+    let join_workers: usize = parse_kv(pjoin_summary, "workers").parse().expect("workers");
+    assert!(
+        join_workers >= 2,
+        "expected >= 2 forked parallel join workers: {pjoin:?}"
+    );
+
+    assert_eq!(client.send("QUIT"), vec!["OK bye"]);
+    pm.shutdown_gracefully();
+}
+
 fn verify_crash_recovery(port: u16, expected_pm_pid: i32, crashed_pid: i32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {

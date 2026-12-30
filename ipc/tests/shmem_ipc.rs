@@ -9,8 +9,9 @@
 use disk_manager::{DiskManager, ForkNumber, RelFileLocator, TEMPLATE1_DB_OID};
 use ipc::sys::{self, ForkResult};
 use ipc::{
-    buffer_pool_shmem_bytes, proc_array_shmem_bytes, ProcRole, SharedBufferPool,
-    SharedMemorySegment, SharedProcArray, ShmemLWLock, ShmemLWLockTranche, ShmemSpinLock,
+    buffer_pool_shmem_bytes, parallel_aggregate, parallel_hash_join, parallel_seq_scan,
+    proc_array_shmem_bytes, ProcRole, SharedBufferPool, SharedMemorySegment, SharedProcArray,
+    ShmemLWLock, ShmemLWLockTranche, ShmemSpinLock,
 };
 use std::fs;
 use std::path::PathBuf;
@@ -30,6 +31,7 @@ fn cross_process_ipc_and_shared_buffer_suite() {
     test_mmap_spinlock_across_forked_processes();
     test_shmem_lwlock_blocking_wakeup_across_fork();
     test_shared_buffer_pool_visibility_across_fork();
+    test_multi_process_parallel_scan_agg_and_hash_join();
 }
 
 fn test_mmap_spinlock_across_forked_processes() {
@@ -270,6 +272,114 @@ fn test_shared_buffer_pool_visibility_across_fork() {
         )
         .expect("disk read after flush");
     assert_eq!(on_disk.as_deref(), Some(b"dirty_in_shmem_only".as_slice()));
+
+    proc_array.close_semaphores();
+    let _ = fs::remove_dir_all(&pgdata);
+}
+
+fn test_multi_process_parallel_scan_agg_and_hash_join() {
+    let pgdata = temp_pgdata("parallel_exec");
+    let disk = DiskManager::new(&pgdata);
+    disk.init_layout().expect("init layout");
+
+    let nbuffers = 64;
+    let total_bytes = 64 * 1024 + proc_array_shmem_bytes(16) + buffer_pool_shmem_bytes(nbuffers);
+    let shmem = SharedMemorySegment::create(total_bytes).expect("create shmem");
+    let mut proc_array = SharedProcArray::init_in_shmem(&shmem, 16).expect("init proc array");
+    proc_array.register_postmaster();
+    let buf_pool =
+        SharedBufferPool::init_in_shmem(&shmem, &proc_array, nbuffers).expect("init bufpool");
+
+    // Populate a multi-block table (`rel_oid = 20001`) with `group:value` rows
+    // (~500 B padding per row so rows span >= 4 blocks for 4 parallel OS workers!).
+    let agg_rel = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, 20001);
+    disk.create_relation(agg_rel, ForkNumber::Main)
+        .expect("create agg_rel");
+
+    let mut expected_sales = 0i64;
+    let mut expected_eng = 0i64;
+    for i in 1..=80i64 {
+        let (grp, val) = if i % 2 == 0 {
+            expected_sales += i * 10;
+            ("sales", i * 10)
+        } else {
+            expected_eng += i * 10;
+            ("eng", i * 10)
+        };
+        let payload = format!("{grp}:{val}");
+        buf_pool
+            .insert_tuple(&disk, agg_rel, ForkNumber::Main, payload.as_bytes())
+            .expect("insert agg row");
+        // Add a larger filler tuple on every 10th row to force multiple 8 KiB blocks.
+        if i % 10 == 0 {
+            let pad = format!("pad_block_{i}_{}", "x".repeat(1200));
+            buf_pool
+                .insert_tuple(&disk, agg_rel, ForkNumber::Main, pad.as_bytes())
+                .expect("insert pad");
+        }
+    }
+    buf_pool.flush_all(&disk).expect("flush agg_rel");
+    assert!(disk.nblocks(agg_rel, ForkNumber::Main).expect("nblocks") >= 2);
+
+    // 1. Multi-process Parallel Seq Scan + Gather Merge with pushed-down filter.
+    let scan_res = parallel_seq_scan(
+        &disk,
+        &proc_array,
+        &buf_pool,
+        agg_rel,
+        4,
+        Some("sales:"),
+        true,
+    )
+    .expect("parallel_seq_scan");
+    assert_eq!(scan_res.rows.len(), 40);
+    assert!(scan_res.workers_used >= 2);
+    assert_eq!(scan_res.worker_pids.len(), scan_res.workers_used);
+    // Verify Gather Merge global `(block, offset)` ordering.
+    for pair in scan_res.rows.windows(2) {
+        assert!((pair[0].0.block, pair[0].0.offset) < (pair[1].0.block, pair[1].0.offset));
+    }
+
+    // 2. Multi-process 2-Phase Parallel Aggregation (Partial -> Gather -> Finalize).
+    let pagg_out =
+        parallel_aggregate(&disk, &proc_array, &buf_pool, agg_rel, 4).expect("parallel_aggregate");
+    assert_eq!(pagg_out.groups.len(), 2);
+    assert_eq!(pagg_out.groups[0].group, "eng");
+    assert_eq!(pagg_out.groups[0].count, 40);
+    assert_eq!(pagg_out.groups[0].sum, expected_eng);
+    assert_eq!(pagg_out.groups[1].group, "sales");
+    assert_eq!(pagg_out.groups[1].count, 40);
+    assert_eq!(pagg_out.groups[1].sum, expected_sales);
+
+    // 3. Multi-process Shared Parallel Hash Join (`Build -> ShmBarrier -> Probe -> Gather`).
+    let outer_rel = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, 20002);
+    let inner_rel = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, 20003);
+    disk.create_relation(outer_rel, ForkNumber::Main)
+        .expect("create outer");
+    disk.create_relation(inner_rel, ForkNumber::Main)
+        .expect("create inner");
+
+    for k in 0..40 {
+        let row = format!("k{k}:outer_{k}_{}", "a".repeat(300));
+        buf_pool
+            .insert_tuple(&disk, outer_rel, ForkNumber::Main, row.as_bytes())
+            .expect("insert outer");
+    }
+    for k in 20..60 {
+        let row = format!("k{k}:inner_{k}_{}", "b".repeat(300));
+        buf_pool
+            .insert_tuple(&disk, inner_rel, ForkNumber::Main, row.as_bytes())
+            .expect("insert inner");
+    }
+    buf_pool.flush_all(&disk).expect("flush join tables");
+
+    let join_res = parallel_hash_join(&disk, &proc_array, &buf_pool, outer_rel, inner_rel, 4)
+        .expect("parallel_hash_join");
+    // Keys 20..40 overlap -> 20 exact joined rows!
+    assert_eq!(join_res.rows.len(), 20);
+    assert!(join_res.workers_used >= 2);
+    assert_eq!(join_res.build_tuples, 40);
+    assert_eq!(join_res.probe_tuples, 40);
 
     proc_array.close_semaphores();
     let _ = fs::remove_dir_all(&pgdata);
