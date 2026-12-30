@@ -4,11 +4,12 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "f1 distributed database server daemon"
+description = "f1 PostgreSQL-style Process-per-Worker database server daemon"
 
 [dependencies]
 common = { path = "../../common" }
 execution = { path = "../../execution" }
+ipc = { path = "../../ipc" }
 sql = { path = "../../sql" }
 
 [lints]
