@@ -23,6 +23,7 @@
 //!   shared-memory recovery (`postmaster.c`).
 
 pub mod backend;
+pub mod parallel;
 pub mod postmaster;
 pub mod proc;
 pub mod shared_buffer;
@@ -30,6 +31,11 @@ pub mod shmem;
 pub mod sync;
 pub mod sys;
 
+pub use parallel::{
+    parallel_aggregate, parallel_hash_join, parallel_seq_scan, GroupAggStats, ParallelAggResult,
+    ParallelHashJoinResult, ParallelScanDesc, ParallelScanResult, ShmBarrier, ShmBarrierState,
+    PHJ_DEFAULT_BUCKETS, PHJ_MAX_KEY_LEN, PHJ_MAX_VAL_LEN,
+};
 pub use postmaster::{
     Postmaster, PostmasterConfig, PostmasterSummary, DEFAULT_MAX_CONNECTIONS, DEFAULT_PORT,
     DEFAULT_SHARED_BUFFERS,
