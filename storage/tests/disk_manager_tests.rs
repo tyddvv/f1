@@ -48,7 +48,7 @@ fn relfile_paths_match_postgres_layout() {
     let custom_rel = RelFileLocator::new(20000, 16384, 5555);
     assert_eq!(
         custom_rel.segment_path(&pg_data, ForkNumber::Main, 0),
-        PathBuf::from("/pgdata/pg_tblspc/20000/16384/5555")
+        PathBuf::from("/pgdata/pg_tblspc/20000/PG_16_202307071/16384/5555")
     );
 }
 

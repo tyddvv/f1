@@ -7,7 +7,7 @@
 //! On-disk layout under `$PG_DATA`:
 //! - Default tablespace (`1663`): `$PG_DATA/base/<db_oid>/<rel_number>[_<fork>][.<seg>]`
 //! - Global tablespace (`1664`):  `$PG_DATA/global/<rel_number>[_<fork>][.<seg>]`
-//! - Custom tablespace:           `$PG_DATA/pg_tblspc/<spc_oid>/<db_oid>/<rel_number>[_<fork>][.<seg>]`
+//! - Custom tablespace:           `$PG_DATA/pg_tblspc/<spc_oid>/PG_16_202307071/<db_oid>/<rel_number>[_<fork>][.<seg>]`
 //!
 //! Segment 0 omits the `.0` suffix (e.g. `base/1/6783`). Subsequent segments
 //! append `.<seg>` (e.g. `base/1/6783.1`, `base/1/6783.2`).
@@ -31,6 +31,14 @@ pub const GLOBAL_TABLESPACE_OID: Oid = 1664;
 
 /// OID of the built-in `template1` database.
 pub const TEMPLATE1_DB_OID: Oid = 1;
+
+/// PostgreSQL per-major-version tablespace subdirectory
+/// (`TABLESPACE_VERSION_DIRECTORY` in `src/include/catalog/catversion.h`).
+///
+/// Inside every custom tablespace symlink target (`$PGDATA/pg_tblspc/<spc_oid>`),
+/// PostgreSQL stores database folders under this versioned directory so multiple
+/// major versions can safely share a mount point during `pg_upgrade`.
+pub const TABLESPACE_VERSION_DIRECTORY: &str = "PG_16_202307071";
 
 /// Identifies which fork of a relation a file belongs to.
 ///
@@ -100,6 +108,7 @@ impl RelFileLocator {
             custom => pg_data
                 .join("pg_tblspc")
                 .join(custom.to_string())
+                .join(TABLESPACE_VERSION_DIRECTORY)
                 .join(self.db_oid.to_string()),
         }
     }
