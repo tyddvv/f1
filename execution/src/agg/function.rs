@@ -307,6 +307,73 @@ impl AggState {
         }
     }
 
+    /// Combines a partial aggregate transition state from a parallel worker
+    /// into `self` (`aggcombinefn` / `Finalize HashAggregate` in PostgreSQL).
+    #[allow(clippy::cast_precision_loss)]
+    pub fn combine(&mut self, other: &Self) {
+        match (self, other) {
+            (Self::Count(a), Self::Count(b)) => *a = a.saturating_add(*b),
+            (Self::CountDistinct(a), Self::CountDistinct(b)) => {
+                for v in b {
+                    a.insert(v.clone());
+                }
+            }
+            (
+                Self::Sum {
+                    int_sum: a_int,
+                    float_sum: a_flt,
+                    is_float: a_is_flt,
+                    has_value: a_has,
+                },
+                Self::Sum {
+                    int_sum: b_int,
+                    float_sum: b_flt,
+                    is_float: b_is_flt,
+                    has_value: b_has,
+                },
+            ) => {
+                if !*b_has {
+                    return;
+                }
+                if !*a_has {
+                    *a_int = *b_int;
+                    *a_flt = *b_flt;
+                    *a_is_flt = *b_is_flt;
+                    *a_has = true;
+                    return;
+                }
+                if *a_is_flt || *b_is_flt {
+                    let av = if *a_is_flt { *a_flt } else { *a_int as f64 };
+                    let bv = if *b_is_flt { *b_flt } else { *b_int as f64 };
+                    *a_flt = av + bv;
+                    *a_is_flt = true;
+                } else {
+                    *a_int = a_int.saturating_add(*b_int);
+                }
+            }
+            (
+                Self::Avg {
+                    sum: a_sum,
+                    count: a_cnt,
+                },
+                Self::Avg {
+                    sum: b_sum,
+                    count: b_cnt,
+                },
+            ) => {
+                *a_sum += *b_sum;
+                *a_cnt += *b_cnt;
+            }
+            (Self::Min(a), Self::Min(Some(b))) if a.as_ref().is_none_or(|cur| b < cur) => {
+                *a = Some(b.clone());
+            }
+            (Self::Max(a), Self::Max(Some(b))) if a.as_ref().is_none_or(|cur| b > cur) => {
+                *a = Some(b.clone());
+            }
+            _ => {}
+        }
+    }
+
     /// Finalizes the transition state into its scalar SQL output value
     /// (`finalize_aggregate`).
     #[allow(clippy::cast_precision_loss)]
