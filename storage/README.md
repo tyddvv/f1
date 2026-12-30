@@ -44,6 +44,88 @@ $PGDATA/
 └── pg_logical/             # Logical replication state
 ```
 
+## How `DiskManager` Works
+
+`DiskManager` (`src/disk_manager.rs`) maps logical `(RelFileLocator, ForkNumber, BlockNumber)` addresses onto 1 GiB segmented OS files, caches open file descriptors, and coordinates Free Space Map (`_fsm`) lookups when inserting tuples.
+
+### 1. Logical Block → Segment File & Byte Offset (`read_page` / `write_page`)
+
+```text
+  Caller: read_page(locator, fork, block_num)
+                 │
+                 ▼
+  ┌──────────────────────────────────────────────────────┐
+  │ split_block(block_num)    (relseg_size = 131,072)    │
+  │                                                      │
+  │   segment     = block_num / relseg_size              │
+  │   seg_block   = block_num % relseg_size              │
+  │   byte_offset = seg_block * 8192 (BLCKSZ)            │
+  └──────────────────────────┬───────────────────────────┘
+                             │
+                             ▼
+  ┌──────────────────────────────────────────────────────┐
+  │ FD Cache: Mutex<HashMap<SegmentKey, File>>           │
+  │   Key = (RelFileLocator, ForkNumber, segment)        │
+  │                                                      │
+  │   HIT  ──► reuse cached File handle                  │
+  │   MISS ──► open "$PGDATA/.../<rel>[_<fork>][.<seg>]" │
+  │            and insert into cache                     │
+  └──────────────────────────┬───────────────────────────┘
+                             │
+                             ▼
+  ┌──────────────────────────────────────────────────────┐
+  │ OS File I/O                                          │
+  │   file.seek(Start(byte_offset))                      │
+  │   file.read_exact(8 KiB)  /  file.write_all(8 KiB)   │
+  └──────────────────────────────────────────────────────┘
+```
+
+### 2. Segment Rollover (`extend_page`)
+
+When a relation grows past `relseg_size` blocks (1 GiB by default), `DiskManager` transparently rolls over to `.1`, `.2`, etc.:
+
+```text
+  Logical Blocks:  [ 0 .. N-1 ]        [ N .. 2N-1 ]       [ 2N .. 3N-1 ]
+                        │                    │                    │
+                        ▼                    ▼                    ▼
+  On-Disk Files:   base/1/16389        base/1/16389.1      base/1/16389.2
+                   (segment 0)         (segment 1)         (segment 2)
+                   (up to 1 GiB)       (up to 1 GiB)       (up to 1 GiB)
+
+  * N = relseg_size (default 131,072 blocks × 8 KiB = 1 GiB)
+```
+
+### 3. FSM-Backed Tuple Insertion (`insert_tuple` on `Main` fork)
+
+```text
+  insert_tuple(locator, Main, tuple)
+                 │
+                 ▼
+  ┌──────────────────────────────────────────┐
+  │ 1. Query _fsm: get_page_with_free_space  │◄──────────┐
+  └──────────────────┬───────────────────────┘           │
+                     │                                   │
+           ┌─────────┴─────────┐                         │
+           │                   │                         │
+      Some(block)             None                       │
+           │                   │                         │
+           ▼                   ▼                         │
+  read_page(block)      Create new Page                  │
+  page.add_item()       page.add_item()                  │
+           │            set_checksum()                   │
+     ┌─────┴─────┐      extend_page(nblocks)             │
+     │           │      update _fsm(nblocks, free)       │
+    Ok     NotEnoughSpace      │                         │
+     │           │             ▼                         │
+     ▼           │      Return ItemPointer               │
+  set_checksum() │                                       │
+  write_page()   └──► update _fsm(block, actual_free) ───┘
+  update _fsm()       (fix stale entry & retry)
+     │
+     ▼
+  Return ItemPointer { block, offset }
+```
+
 ## Modules
 
 - `src/relfile.rs` — `RelFileLocator`, `ForkNumber` (`_fsm`, `_vm`, `_init`), and segment path mapping.
