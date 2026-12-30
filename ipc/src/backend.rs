@@ -14,7 +14,9 @@ use crate::proc::{BackendState, ProcRole, SharedProcArray};
 use crate::shared_buffer::SharedBufferPool;
 use crate::shmem::SharedMemorySegment;
 use crate::sys;
-use disk_manager::{DiskManager, ForkNumber, ItemPointer, RelFileLocator, TEMPLATE1_DB_OID};
+use disk_manager::{
+    DiskManager, ForkNumber, ItemPointer, RelFileLocator, TablespaceManager, TEMPLATE1_DB_OID,
+};
 use std::io::{self, BufRead, BufReader, Write};
 use std::net::TcpStream;
 use std::path::Path;
@@ -164,16 +166,28 @@ fn execute_command(
                 "BUFFERS" => {
                     write_buffers(out, buf_pool)?;
                 }
+                "TABLESPACES" => {
+                    write_tablespaces(out, disk)?;
+                }
                 _ => {
                     writeln!(
                         out,
-                        "ERR unknown SHOW target (try SHOW PROCESSES or SHOW BUFFERS)"
+                        "ERR unknown SHOW target (try SHOW PROCESSES, SHOW BUFFERS, or SHOW TABLESPACES)"
                     )?;
                 }
             }
         }
+        "\\DB" => {
+            write_tablespaces(out, disk)?;
+        }
         "CREATE" => {
             handle_create(raw, out, disk)?;
+        }
+        "DROP" => {
+            handle_drop(raw, out, disk)?;
+        }
+        "ALTER" => {
+            handle_alter(raw, out, disk, buf_pool)?;
         }
         "INSERT" => {
             handle_insert(raw, out, disk, buf_pool)?;
@@ -181,6 +195,8 @@ fn execute_command(
         "SELECT" => {
             if upper.contains("PG_STAT_ACTIVITY") {
                 write_processes(out, proc_array)?;
+            } else if upper.contains("PG_TABLESPACE") {
+                write_tablespaces(out, disk)?;
             } else {
                 handle_select(raw, out, disk, buf_pool)?;
             }
@@ -320,19 +336,190 @@ fn write_buffers(out: &mut TcpStream, buf_pool: &SharedBufferPool<'_>) -> io::Re
     )
 }
 
-fn handle_create(raw: &str, out: &mut TcpStream, disk: &DiskManager) -> io::Result<()> {
-    let tokens: Vec<&str> = raw.split_whitespace().collect();
-    if tokens.len() != 3 || !tokens[1].eq_ignore_ascii_case("TABLE") {
-        return writeln!(out, "ERR usage: CREATE TABLE <rel_oid>");
-    }
-    let Ok(rel_oid) = tokens[2].parse::<u32>() else {
-        return writeln!(out, "ERR invalid rel_oid: {}", tokens[2]);
-    };
-    let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
-    match disk.create_relation(locator, ForkNumber::Main) {
-        Ok(()) => writeln!(out, "OK created relation {rel_oid}"),
+fn resolve_locator(disk: &DiskManager, rel_oid: u32) -> RelFileLocator {
+    let ts_mgr = TablespaceManager::new(disk.pg_data());
+    ts_mgr
+        .locate_relation(TEMPLATE1_DB_OID, rel_oid)
+        .ok()
+        .flatten()
+        .unwrap_or_else(|| RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid))
+}
+
+fn write_tablespaces(out: &mut TcpStream, disk: &DiskManager) -> io::Result<()> {
+    let ts_mgr = TablespaceManager::new(disk.pg_data());
+    match ts_mgr.list() {
+        Ok(entries) => {
+            writeln!(out, "ROWS {}", entries.len())?;
+            for e in &entries {
+                let loc = e
+                    .location
+                    .as_ref()
+                    .map_or_else(|| "-".to_string(), |p| p.display().to_string());
+                let opts = e.options.format_compact();
+                let opts_display = if opts.is_empty() { "-" } else { &opts };
+                let size = ts_mgr.tablespace_size_bytes(e.oid).unwrap_or(0);
+                writeln!(
+                    out,
+                    "oid={} name={} location={} size_bytes={} options={}",
+                    e.oid, e.name, loc, size, opts_display
+                )?;
+            }
+            writeln!(out, "OK {} tablespaces", entries.len())
+        }
         Err(err) => writeln!(out, "ERR {err}"),
     }
+}
+
+fn handle_create(raw: &str, out: &mut TcpStream, disk: &DiskManager) -> io::Result<()> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() >= 2 && tokens[1].eq_ignore_ascii_case("TABLESPACE") {
+        if tokens.len() != 5 || !tokens[3].eq_ignore_ascii_case("LOCATION") {
+            return writeln!(out, "ERR usage: CREATE TABLESPACE <name> LOCATION <path>");
+        }
+        let name = tokens[2];
+        let location = tokens[4].trim_matches(['\'', '"']);
+        let ts_mgr = TablespaceManager::new(disk.pg_data());
+        return match ts_mgr.create_tablespace(name, location) {
+            Ok(entry) => writeln!(
+                out,
+                "OK created tablespace {} oid={} location={}",
+                entry.name, entry.oid, location
+            ),
+            Err(err) => writeln!(out, "ERR {err}"),
+        };
+    }
+
+    if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("TABLE") {
+        let Ok(rel_oid) = tokens[2].parse::<u32>() else {
+            return writeln!(out, "ERR invalid rel_oid: {}", tokens[2]);
+        };
+        let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
+        return match disk.create_relation(locator, ForkNumber::Main) {
+            Ok(()) => writeln!(out, "OK created relation {rel_oid}"),
+            Err(err) => writeln!(out, "ERR {err}"),
+        };
+    }
+
+    if tokens.len() == 5
+        && tokens[1].eq_ignore_ascii_case("TABLE")
+        && tokens[3].eq_ignore_ascii_case("TABLESPACE")
+    {
+        let Ok(rel_oid) = tokens[2].parse::<u32>() else {
+            return writeln!(out, "ERR invalid rel_oid: {}", tokens[2]);
+        };
+        let ts_name = tokens[4];
+        let ts_mgr = TablespaceManager::new(disk.pg_data());
+        return match ts_mgr.get_by_name(ts_name) {
+            Ok(Some(entry)) => {
+                let locator = RelFileLocator::new(entry.oid, TEMPLATE1_DB_OID, rel_oid);
+                match disk.create_relation(locator, ForkNumber::Main) {
+                    Ok(()) => writeln!(
+                        out,
+                        "OK created relation {rel_oid} tablespace={} spc_oid={}",
+                        entry.name, entry.oid
+                    ),
+                    Err(err) => writeln!(out, "ERR {err}"),
+                }
+            }
+            Ok(None) => writeln!(out, "ERR tablespace \"{ts_name}\" does not exist"),
+            Err(err) => writeln!(out, "ERR {err}"),
+        };
+    }
+
+    writeln!(
+        out,
+        "ERR usage: CREATE TABLE <rel_oid> [TABLESPACE <name>] | CREATE TABLESPACE <name> LOCATION <path>"
+    )
+}
+
+fn handle_drop(raw: &str, out: &mut TcpStream, disk: &DiskManager) -> io::Result<()> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() == 3 && tokens[1].eq_ignore_ascii_case("TABLESPACE") {
+        let ts_mgr = TablespaceManager::new(disk.pg_data());
+        return match ts_mgr.drop_tablespace(tokens[2]) {
+            Ok(oid) => writeln!(out, "OK dropped tablespace {} oid={oid}", tokens[2]),
+            Err(err) => writeln!(out, "ERR {err}"),
+        };
+    }
+    writeln!(out, "ERR usage: DROP TABLESPACE <name>")
+}
+
+fn handle_alter(
+    raw: &str,
+    out: &mut TcpStream,
+    disk: &DiskManager,
+    buf_pool: &SharedBufferPool<'_>,
+) -> io::Result<()> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    let ts_mgr = TablespaceManager::new(disk.pg_data());
+
+    if tokens.len() == 6
+        && tokens[1].eq_ignore_ascii_case("TABLESPACE")
+        && tokens[3].eq_ignore_ascii_case("RENAME")
+        && tokens[4].eq_ignore_ascii_case("TO")
+    {
+        return match ts_mgr.rename_tablespace(tokens[2], tokens[5]) {
+            Ok(entry) => writeln!(
+                out,
+                "OK renamed tablespace oid={} name={}",
+                entry.oid, entry.name
+            ),
+            Err(err) => writeln!(out, "ERR {err}"),
+        };
+    }
+
+    if tokens.len() == 5
+        && tokens[1].eq_ignore_ascii_case("TABLESPACE")
+        && tokens[3].eq_ignore_ascii_case("SET")
+    {
+        let kv = tokens[4].trim_matches(['(', ')']);
+        let Some((k, v)) = kv.split_once('=') else {
+            return writeln!(out, "ERR usage: ALTER TABLESPACE <name> SET <key>=<value>");
+        };
+        return match ts_mgr.set_option(tokens[2], k, v) {
+            Ok(entry) => writeln!(
+                out,
+                "OK updated tablespace {} options={}",
+                entry.name,
+                entry.options.format_compact()
+            ),
+            Err(err) => writeln!(out, "ERR {err}"),
+        };
+    }
+
+    if tokens.len() == 6
+        && tokens[1].eq_ignore_ascii_case("TABLE")
+        && tokens[3].eq_ignore_ascii_case("SET")
+        && tokens[4].eq_ignore_ascii_case("TABLESPACE")
+    {
+        let Ok(rel_oid) = tokens[2].parse::<u32>() else {
+            return writeln!(out, "ERR invalid rel_oid: {}", tokens[2]);
+        };
+        let dst_name = tokens[5];
+        let src = resolve_locator(disk, rel_oid);
+        let dst_entry = match ts_mgr.get_by_name(dst_name) {
+            Ok(Some(e)) => e,
+            Ok(None) => return writeln!(out, "ERR tablespace \"{dst_name}\" does not exist"),
+            Err(err) => return writeln!(out, "ERR {err}"),
+        };
+        // Flush any dirty pages in shared memory before moving files across disks.
+        if let Err(err) = buf_pool.flush_all(disk) {
+            return writeln!(out, "ERR {err}");
+        }
+        return match ts_mgr.move_relation_tablespace(disk, src, dst_entry.oid) {
+            Ok(new_loc) => writeln!(
+                out,
+                "OK moved relation {rel_oid} to tablespace={} spc_oid={}",
+                dst_entry.name, new_loc.spc_oid
+            ),
+            Err(err) => writeln!(out, "ERR {err}"),
+        };
+    }
+
+    writeln!(
+        out,
+        "ERR usage: ALTER TABLESPACE <name> RENAME TO <new> | ALTER TABLESPACE <name> SET <k>=<v> | ALTER TABLE <oid> SET TABLESPACE <name>"
+    )
 }
 
 fn handle_insert(
@@ -352,7 +539,7 @@ fn handle_insert(
     let Ok(rel_oid) = rel_str.parse::<u32>() else {
         return writeln!(out, "ERR invalid rel_oid: {rel_str}");
     };
-    let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
+    let locator = resolve_locator(disk, rel_oid);
     match buf_pool.insert_tuple(disk, locator, ForkNumber::Main, payload.as_bytes()) {
         Ok(ctid) => writeln!(out, "OK ctid=({},{})", ctid.block, ctid.offset),
         Err(err) => writeln!(out, "ERR {err}"),
@@ -376,7 +563,7 @@ fn handle_select(
     ) else {
         return writeln!(out, "ERR invalid numeric arguments in SELECT");
     };
-    let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
+    let locator = resolve_locator(disk, rel_oid);
     let ctid = ItemPointer { block, offset };
     match buf_pool.read_tuple(disk, locator, ForkNumber::Main, ctid) {
         Ok(Some(bytes)) => writeln!(out, "OK {}", String::from_utf8_lossy(&bytes)),
@@ -398,7 +585,7 @@ fn handle_scan(
     let Ok(rel_oid) = tokens[1].parse::<u32>() else {
         return writeln!(out, "ERR invalid rel_oid: {}", tokens[1]);
     };
-    let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
+    let locator = resolve_locator(disk, rel_oid);
     match buf_pool.scan_tuples(disk, locator, ForkNumber::Main) {
         Ok(rows) => {
             writeln!(out, "ROWS {}", rows.len())?;
@@ -439,7 +626,7 @@ fn handle_parallel_scan(
         return writeln!(out, "ERR invalid numeric arguments in PSCAN");
     };
     let filter = tokens.get(3).copied();
-    let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
+    let locator = resolve_locator(disk, rel_oid);
 
     match parallel_seq_scan(disk, proc_array, buf_pool, locator, workers, filter, true) {
         Ok(res) => {
@@ -481,7 +668,7 @@ fn handle_parallel_agg(
     let (Ok(rel_oid), Ok(workers)) = (tokens[1].parse::<u32>(), tokens[2].parse::<usize>()) else {
         return writeln!(out, "ERR invalid numeric arguments in PAGG");
     };
-    let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
+    let locator = resolve_locator(disk, rel_oid);
 
     match parallel_aggregate(disk, proc_array, buf_pool, locator, workers) {
         Ok(res) => {
@@ -530,8 +717,8 @@ fn handle_parallel_join(
     ) else {
         return writeln!(out, "ERR invalid numeric arguments in PJOIN");
     };
-    let outer = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, outer_oid);
-    let inner = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, inner_oid);
+    let outer = resolve_locator(disk, outer_oid);
+    let inner = resolve_locator(disk, inner_oid);
 
     match parallel_hash_join(disk, proc_array, buf_pool, outer, inner, workers) {
         Ok(res) => {
