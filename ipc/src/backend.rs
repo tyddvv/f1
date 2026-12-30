@@ -9,6 +9,7 @@
 //! - A process-local [`DiskManager`] VFD cache backed by `$PGDATA` (exact
 //!   PostgreSQL `md.c` architecture).
 
+use crate::parallel::{parallel_aggregate, parallel_hash_join, parallel_seq_scan};
 use crate::proc::{BackendState, ProcRole, SharedProcArray};
 use crate::shared_buffer::SharedBufferPool;
 use crate::shmem::SharedMemorySegment;
@@ -187,6 +188,15 @@ fn execute_command(
         "SCAN" => {
             handle_scan(raw, out, disk, buf_pool)?;
         }
+        "PSCAN" => {
+            handle_parallel_scan(raw, out, disk, proc_array, buf_pool)?;
+        }
+        "PAGG" => {
+            handle_parallel_agg(raw, out, disk, proc_array, buf_pool)?;
+        }
+        "PJOIN" => {
+            handle_parallel_join(raw, out, disk, proc_array, buf_pool)?;
+        }
         "CHECKPOINT" => match buf_pool.flush_all(disk) {
             Ok(flushed) => writeln!(out, "OK flushed {flushed} dirty buffers")?,
             Err(err) => writeln!(out, "ERR {err}")?,
@@ -214,49 +224,64 @@ fn execute_command(
 }
 
 fn write_help(out: &mut TcpStream) -> io::Result<()> {
-    writeln!(out, "ROWS 11")?;
+    writeln!(out, "ROWS 14")?;
     writeln!(
         out,
-        "PING                         - check backend worker liveness & OS PID"
+        "PING                                 - check backend worker liveness & OS PID"
     )?;
     writeln!(
         out,
-        "WHOAMI                       - show backend PID, slot, postmaster PID"
+        "WHOAMI                               - show backend PID, slot, postmaster PID"
     )?;
     writeln!(
         out,
-        "SHOW PROCESSES               - list live OS worker processes (pg_stat_activity)"
+        "SHOW PROCESSES                       - list live OS worker processes (pg_stat_activity)"
     )?;
     writeln!(
         out,
-        "SHOW BUFFERS                 - show shared-memory buffer pool statistics"
+        "SHOW BUFFERS                         - show shared-memory buffer pool statistics"
     )?;
     writeln!(
         out,
-        "CREATE TABLE <rel_oid>       - create relation file under $PGDATA/base/1/"
+        "CREATE TABLE <rel_oid>               - create relation file under $PGDATA/base/1/"
     )?;
     writeln!(
         out,
-        "INSERT <rel_oid> <payload>   - insert tuple into shared buffer pool"
+        "INSERT <rel_oid> <payload>           - insert tuple into shared buffer pool"
     )?;
     writeln!(
         out,
-        "SELECT <rel_oid> <blk> <off> - read tuple by ctid from shared buffer pool"
+        "SELECT <rel_oid> <blk> <off>         - read tuple by ctid from shared buffer pool"
     )?;
     writeln!(
         out,
-        "SCAN <rel_oid>               - scan all tuples through shared buffer pool"
+        "SCAN <rel_oid>                       - scan all tuples through shared buffer pool"
     )?;
     writeln!(
         out,
-        "CHECKPOINT                   - flush all dirty shared buffers to disk"
+        "PSCAN <rel_oid> <workers> [substr]   - multi-process Parallel Seq Scan + Gather Merge"
     )?;
     writeln!(
         out,
-        "CRASH                        - crash THIS backend process to test Postmaster recovery"
+        "PAGG <rel_oid> <workers>             - multi-process 2-phase Partial/Finalize Parallel Agg"
     )?;
-    writeln!(out, "QUIT                         - disconnect cleanly")?;
-    writeln!(out, "OK 11 commands")
+    writeln!(
+        out,
+        "PJOIN <outer> <inner> <workers>      - multi-process Shared Parallel Hash Join"
+    )?;
+    writeln!(
+        out,
+        "CHECKPOINT                           - flush all dirty shared buffers to disk"
+    )?;
+    writeln!(
+        out,
+        "CRASH                                - crash THIS backend process to test Postmaster recovery"
+    )?;
+    writeln!(
+        out,
+        "QUIT                                 - disconnect cleanly"
+    )?;
+    writeln!(out, "OK 14 commands")
 }
 
 fn write_processes(out: &mut TcpStream, proc_array: &SharedProcArray<'_>) -> io::Result<()> {
@@ -387,6 +412,142 @@ fn handle_scan(
                 )?;
             }
             writeln!(out, "OK {} rows", rows.len())
+        }
+        Err(err) => writeln!(out, "ERR {err}"),
+    }
+}
+
+fn format_pids(pids: &[sys::Pid]) -> String {
+    pids.iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(",")
+}
+
+fn handle_parallel_scan(
+    raw: &str,
+    out: &mut TcpStream,
+    disk: &DiskManager,
+    proc_array: &SharedProcArray<'_>,
+    buf_pool: &SharedBufferPool<'_>,
+) -> io::Result<()> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() < 3 {
+        return writeln!(out, "ERR usage: PSCAN <rel_oid> <workers> [filter_substr]");
+    }
+    let (Ok(rel_oid), Ok(workers)) = (tokens[1].parse::<u32>(), tokens[2].parse::<usize>()) else {
+        return writeln!(out, "ERR invalid numeric arguments in PSCAN");
+    };
+    let filter = tokens.get(3).copied();
+    let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
+
+    match parallel_seq_scan(disk, proc_array, buf_pool, locator, workers, filter, true) {
+        Ok(res) => {
+            writeln!(out, "ROWS {}", res.rows.len())?;
+            for (ctid, bytes) in &res.rows {
+                writeln!(
+                    out,
+                    "({},{}) {}",
+                    ctid.block,
+                    ctid.offset,
+                    String::from_utf8_lossy(bytes)
+                )?;
+            }
+            writeln!(
+                out,
+                "OK rows={} workers={} worker_pids=[{}] blocks={} scanned={}",
+                res.rows.len(),
+                res.workers_used,
+                format_pids(&res.worker_pids),
+                res.total_blocks,
+                res.tuples_scanned
+            )
+        }
+        Err(err) => writeln!(out, "ERR {err}"),
+    }
+}
+
+fn handle_parallel_agg(
+    raw: &str,
+    out: &mut TcpStream,
+    disk: &DiskManager,
+    proc_array: &SharedProcArray<'_>,
+    buf_pool: &SharedBufferPool<'_>,
+) -> io::Result<()> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() != 3 {
+        return writeln!(out, "ERR usage: PAGG <rel_oid> <workers>");
+    }
+    let (Ok(rel_oid), Ok(workers)) = (tokens[1].parse::<u32>(), tokens[2].parse::<usize>()) else {
+        return writeln!(out, "ERR invalid numeric arguments in PAGG");
+    };
+    let locator = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, rel_oid);
+
+    match parallel_aggregate(disk, proc_array, buf_pool, locator, workers) {
+        Ok(res) => {
+            writeln!(out, "ROWS {}", res.groups.len())?;
+            for g in &res.groups {
+                #[allow(clippy::cast_precision_loss)]
+                let avg = if g.count > 0 {
+                    g.sum as f64 / g.count as f64
+                } else {
+                    0.0
+                };
+                writeln!(
+                    out,
+                    "group={} count={} sum={} min={} max={} avg={avg:.2}",
+                    g.group, g.count, g.sum, g.min, g.max
+                )?;
+            }
+            writeln!(
+                out,
+                "OK groups={} workers={} worker_pids=[{}] scanned={}",
+                res.groups.len(),
+                res.workers_used,
+                format_pids(&res.worker_pids),
+                res.tuples_scanned
+            )
+        }
+        Err(err) => writeln!(out, "ERR {err}"),
+    }
+}
+
+fn handle_parallel_join(
+    raw: &str,
+    out: &mut TcpStream,
+    disk: &DiskManager,
+    proc_array: &SharedProcArray<'_>,
+    buf_pool: &SharedBufferPool<'_>,
+) -> io::Result<()> {
+    let tokens: Vec<&str> = raw.split_whitespace().collect();
+    if tokens.len() != 4 {
+        return writeln!(out, "ERR usage: PJOIN <outer_oid> <inner_oid> <workers>");
+    }
+    let (Ok(outer_oid), Ok(inner_oid), Ok(workers)) = (
+        tokens[1].parse::<u32>(),
+        tokens[2].parse::<u32>(),
+        tokens[3].parse::<usize>(),
+    ) else {
+        return writeln!(out, "ERR invalid numeric arguments in PJOIN");
+    };
+    let outer = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, outer_oid);
+    let inner = RelFileLocator::default_tablespace(TEMPLATE1_DB_OID, inner_oid);
+
+    match parallel_hash_join(disk, proc_array, buf_pool, outer, inner, workers) {
+        Ok(res) => {
+            writeln!(out, "ROWS {}", res.rows.len())?;
+            for (k, ov, iv) in &res.rows {
+                writeln!(out, "key={k} outer={ov} inner={iv}")?;
+            }
+            writeln!(
+                out,
+                "OK rows={} workers={} worker_pids=[{}] build={} probe={}",
+                res.rows.len(),
+                res.workers_used,
+                format_pids(&res.worker_pids),
+                res.build_tuples,
+                res.probe_tuples
+            )
         }
         Err(err) => writeln!(out, "ERR {err}"),
     }
