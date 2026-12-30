@@ -49,10 +49,7 @@ impl<'a> Executor<'a> {
 
     /// Returns the name of the root operator for `plan`.
     pub fn root_operator_name(plan: &PlanNode) -> &'static str {
-        match plan {
-            PlanNode::SeqScan { .. } => "SeqScan",
-            PlanNode::Project { .. } => "Project",
-        }
+        plan.operator_name()
     }
 
     /// Executes a Volcano [`Operator`] tree (`open()` -> `next()` loop -> `close()`).

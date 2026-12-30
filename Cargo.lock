@@ -85,6 +85,9 @@ dependencies = [
 [[package]]
 name = "sql"
 version = "0.1.0"
+dependencies = [
+ "catalog",
+]
 
 [[package]]
 name = "txn"

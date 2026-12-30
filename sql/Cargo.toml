@@ -6,5 +6,8 @@ license.workspace = true
 repository.workspace = true
 description = "SQL parser, analyzer, logical and physical query planner"
 
+[dependencies]
+catalog = { path = "../catalog" }
+
 [lints]
 workspace = true
