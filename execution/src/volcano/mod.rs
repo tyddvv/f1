@@ -22,12 +22,17 @@
 //! required by their algorithm and still stream their output tuple-at-a-time.
 
 pub mod adapters;
+pub mod parallel;
 pub mod pipeline;
 pub mod scans;
 
 pub use adapters::{
     AggOperator, HashJoinOperator, IndexNestLoopOperator, MergeJoinOperator, NestLoopOperator,
     SortKeySpec, SortOperator,
+};
+pub use parallel::{
+    GatherMergeOperator, ParallelAggOperator, ParallelAggStats, ParallelHashJoinOperator,
+    ParallelHashJoinStats,
 };
 pub use pipeline::{BitmapHeapScanOperator, Filter, Limit, Materialize, Project, ValuesScan};
 pub use scans::{

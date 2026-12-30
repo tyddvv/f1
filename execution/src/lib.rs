@@ -28,10 +28,11 @@ pub use sort::{
 };
 pub use volcano::{
     execute_plan, execute_plan_limit, AggOperator, BitmapHeapScanOperator, BoxedOperator,
-    BrinScanOperator, Filter, HashJoinOperator, IndexNestLoopOperator, IndexOnlyScanOperator,
-    IndexScanOperator, IndexScanStats, Limit, Materialize, MergeJoinOperator, NestLoopOperator,
-    Operator, ParallelSeqScanOperator, ParallelSeqScanStats, Project, SeqScanOperator, SortKeySpec,
-    SortOperator, Tuple, ValuesScan,
+    BrinScanOperator, Filter, GatherMergeOperator, HashJoinOperator, IndexNestLoopOperator,
+    IndexOnlyScanOperator, IndexScanOperator, IndexScanStats, Limit, Materialize,
+    MergeJoinOperator, NestLoopOperator, Operator, ParallelAggOperator, ParallelAggStats,
+    ParallelHashJoinOperator, ParallelHashJoinStats, ParallelSeqScanOperator, ParallelSeqScanStats,
+    Project, SeqScanOperator, SortKeySpec, SortOperator, Tuple, ValuesScan,
 };
 
 /// Runs a physical query plan against the storage engine.
