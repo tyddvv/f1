@@ -5,6 +5,7 @@ pub mod fsm;
 pub mod numeric;
 pub mod page;
 pub mod relfile;
+pub mod tablespace;
 pub mod toast;
 pub mod tuple;
 
@@ -22,7 +23,11 @@ pub use page::{
 };
 pub use relfile::{
     BlockNumber, ForkNumber, Oid, RelFileLocator, SegmentNumber, DEFAULT_TABLESPACE_OID,
-    GLOBAL_TABLESPACE_OID, TEMPLATE1_DB_OID,
+    GLOBAL_TABLESPACE_OID, TABLESPACE_VERSION_DIRECTORY, TEMPLATE1_DB_OID,
+};
+pub use tablespace::{
+    TablespaceEntry, TablespaceError, TablespaceManager, TablespaceOptions,
+    DEFAULT_TABLESPACE_NAME, FIRST_USER_TABLESPACE_OID, GLOBAL_TABLESPACE_NAME,
 };
 pub use toast::{
     should_toast, ToastChunk, ToastCompression, ToastError, ToastPointer, ToastTable,
