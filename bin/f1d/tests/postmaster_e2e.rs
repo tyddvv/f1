@@ -317,6 +317,83 @@ fn postmaster_intra_query_parallel_scan_agg_and_hash_join() {
     pm.shutdown_gracefully();
 }
 
+#[test]
+fn postmaster_tablespaces_symlink_placement_and_alter_table_move() {
+    let mut pm = RunningPostmaster::start("tablespaces");
+    let ssd_dir = std::env::temp_dir().join(format!("f1d_e2e_ssd_mount_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&ssd_dir);
+    fs::create_dir_all(&ssd_dir).expect("create ssd_dir");
+
+    let mut client = TestClient::connect(pm.port);
+
+    // 1. CREATE TABLESPACE fast_ssd LOCATION '<ssd_dir>'
+    let create_ts = client.send(&format!(
+        "CREATE TABLESPACE fast_ssd LOCATION '{}'",
+        ssd_dir.display()
+    ));
+    assert!(
+        create_ts[0].starts_with("OK created tablespace fast_ssd oid=16384"),
+        "{create_ts:?}"
+    );
+
+    // 2. ALTER TABLESPACE fast_ssd SET (random_page_cost=1.1)
+    let set_opt = client.send("ALTER TABLESPACE fast_ssd SET (random_page_cost=1.1)");
+    assert!(set_opt[0].contains("random_page_cost=1.1"), "{set_opt:?}");
+
+    // 3. CREATE TABLE 40001 TABLESPACE fast_ssd + INSERT + SELECT + CHECKPOINT
+    let create_tbl = client.send("CREATE TABLE 40001 TABLESPACE fast_ssd");
+    assert!(
+        create_tbl[0].contains("tablespace=fast_ssd spc_oid=16384"),
+        "{create_tbl:?}"
+    );
+    assert_eq!(
+        client.send("INSERT 40001 stored_on_nvme_ssd"),
+        vec!["OK ctid=(0,1)"]
+    );
+    assert_eq!(
+        client.send("SELECT 40001 0 1"),
+        vec!["OK stored_on_nvme_ssd"]
+    );
+    assert_eq!(
+        client.send("CHECKPOINT"),
+        vec!["OK flushed 0 dirty buffers"]
+    );
+
+    // Verify the physical relation file exists under `<ssd_dir>/PG_16_202307071/1/40001`.
+    let physical = ssd_dir.join("PG_16_202307071").join("1").join("40001");
+    assert!(
+        physical.is_file(),
+        "expected physical file at {}",
+        physical.display()
+    );
+
+    // 4. SHOW TABLESPACES lists pg_default, pg_global, and fast_ssd
+    let listed = client.send("SHOW TABLESPACES").join("\n");
+    assert!(listed.contains("name=pg_default"), "{listed}");
+    assert!(listed.contains("name=pg_global"), "{listed}");
+    assert!(listed.contains("name=fast_ssd"), "{listed}");
+
+    // 5. DROP TABLESPACE fast_ssd fails while non-empty
+    let drop_fail = client.send("DROP TABLESPACE fast_ssd");
+    assert!(drop_fail[0].contains("not empty"), "{drop_fail:?}");
+
+    // 6. ALTER TABLE 40001 SET TABLESPACE pg_default moves files back to $PGDATA/base/1/40001
+    let moved = client.send("ALTER TABLE 40001 SET TABLESPACE pg_default");
+    assert!(moved[0].starts_with("OK moved relation 40001"), "{moved:?}");
+    assert!(!physical.exists());
+
+    // 7. DROP TABLESPACE fast_ssd now succeeds cleanly
+    let dropped = client.send("DROP TABLESPACE fast_ssd");
+    assert!(
+        dropped[0].starts_with("OK dropped tablespace fast_ssd"),
+        "{dropped:?}"
+    );
+
+    assert_eq!(client.send("QUIT"), vec!["OK bye"]);
+    pm.shutdown_gracefully();
+    let _ = fs::remove_dir_all(&ssd_dir);
+}
+
 fn verify_crash_recovery(port: u16, expected_pm_pid: i32, crashed_pid: i32) {
     let deadline = Instant::now() + Duration::from_secs(5);
     while Instant::now() < deadline {
