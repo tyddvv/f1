@@ -9,19 +9,5 @@ description = "PostgreSQL-style Process-per-Worker IPC, mmap shared memory, cros
 [dependencies]
 disk_manager = { path = "../storage" }
 
-# `ipc` is the single isolated crate in the workspace permitted to invoke POSIX
-# syscalls (`mmap`, `fork`, `waitpid`, `pipe`, `poll`, `kill`, `signal`) behind
-# safe Rust APIs. All other workspace crates retain `unsafe_code = "forbid"`.
-[lints.rust]
-unsafe_code = "allow"
-missing_docs = "warn"
-
-[lints.clippy]
-all = { level = "warn", priority = -1 }
-pedantic = { level = "warn", priority = -1 }
-module_name_repetitions = "allow"
-must_use_candidate = "allow"
-cast_possible_truncation = "allow"
-cast_lossless = "allow"
-missing_errors_doc = "allow"
-missing_panics_doc = "allow"
+[lints]
+workspace = true

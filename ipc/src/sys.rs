@@ -331,6 +331,7 @@ pub fn set_nonblocking(fd: c_int) -> io::Result<()> {
     if flags < 0 {
         return Err(io::Error::last_os_error());
     }
+    // SAFETY: Standard `fcntl(fd, F_SETFL, ...)` call with valid flags.
     let rc = unsafe { fcntl(fd, F_SETFL, flags | O_NONBLOCK) };
     if rc < 0 {
         return Err(io::Error::last_os_error());

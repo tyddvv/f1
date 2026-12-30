@@ -1,10 +1,8 @@
 //! PostgreSQL-style Process-per-Worker IPC, anonymous `mmap` shared memory,
 //! cross-process synchronization, shared buffer pool, and `Postmaster` server.
 //!
-//! This crate is the **only** crate in the `f1` workspace permitted to invoke
-//! POSIX syscalls (`mmap`, `fork`, `waitpid`, `pipe`, `poll`, `kill`, `signal`)
-//! directly behind safe Rust APIs. All other workspace crates retain
-//! `unsafe_code = "forbid"`.
+//! Invokes POSIX syscalls (`mmap`, `fork`, `waitpid`, `pipe`, `poll`, `kill`,
+//! `signal`) behind safe Rust APIs.
 //!
 //! ## Modules
 //! - [`sys`] — minimal zero-dependency POSIX syscall wrappers (macOS & Linux).
@@ -21,6 +19,8 @@
 //! - [`postmaster`] — single-threaded `Postmaster` supervisor, `postmaster.pid`
 //!   lockfile, `fork()`-per-connection dispatcher, and `HandleChildCrash`
 //!   shared-memory recovery (`postmaster.c`).
+
+#![allow(unsafe_code)]
 
 pub mod backend;
 pub mod parallel;

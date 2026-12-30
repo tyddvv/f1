@@ -6,6 +6,8 @@
 //! Rust test harness never has sibling threads allocating concurrently while
 //! `fork()` is invoked.
 
+#![allow(unsafe_code)]
+
 use disk_manager::{DiskManager, ForkNumber, RelFileLocator, TEMPLATE1_DB_OID};
 use ipc::sys::{self, ForkResult};
 use ipc::{
