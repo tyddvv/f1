@@ -6,4 +6,4 @@ See [CONTRIBUTING.md](CONTRIBUTING.md) for architecture boundaries and commit co
 
 ## License
 
-Dual-licensed under MIT or Apache-2.0.
+Licensed under the [PostgreSQL License](LICENSE).
