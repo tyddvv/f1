@@ -2,6 +2,7 @@
 resolver = "2"
 members = [
     "common",
+    "ipc",
     "storage",
     "buffer",
     "access",
