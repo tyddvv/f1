@@ -49,6 +49,19 @@ pub const HEAP_HASVARWIDTH: u16 = 0x0002;
 /// `t_infomask` flag: tuple contains at least one out-of-line TOAST pointer.
 pub const HEAP_HASEXTERNAL: u16 = 0x0004;
 
+/// `t_infomask` flag: `t_xmax` is a key-share row lock (`FOR KEY SHARE`).
+pub const HEAP_XMAX_KEYSHR_LOCK: u16 = 0x0010;
+
+/// `t_infomask` flag: `t_xmax` is an exclusive row lock (`FOR UPDATE` / `FOR NO KEY UPDATE`).
+pub const HEAP_XMAX_EXCL_LOCK: u16 = 0x0040;
+
+/// `t_infomask` flag: `t_xmax` is a share row lock (`FOR SHARE`), encoded in PostgreSQL
+/// as `HEAP_XMAX_KEYSHR_LOCK | HEAP_XMAX_EXCL_LOCK`.
+pub const HEAP_XMAX_SHR_LOCK: u16 = HEAP_XMAX_KEYSHR_LOCK | HEAP_XMAX_EXCL_LOCK;
+
+/// `t_infomask` flag: `t_xmax` is strictly a row locker, not a deleter/updater.
+pub const HEAP_XMAX_LOCK_ONLY: u16 = 0x0080;
+
 /// `t_infomask` flag: `t_xmin` is known committed.
 pub const HEAP_XMIN_COMMITTED: u16 = 0x0100;
 
@@ -60,6 +73,9 @@ pub const HEAP_XMAX_COMMITTED: u16 = 0x0400;
 
 /// `t_infomask` flag: `t_xmax` is known invalid/aborted.
 pub const HEAP_XMAX_INVALID: u16 = 0x0800;
+
+/// `t_infomask2` flag: `UPDATE` modified key columns (or tuple was `DELETE`d).
+pub const HEAP_KEYS_UPDATED: u16 = 0x2000;
 
 /// `t_infomask2` flag: tuple was updated by a HOT (Heap-Only Tuple) update.
 pub const HEAP_HOT_UPDATED: u16 = 0x4000;
@@ -249,6 +265,11 @@ impl HeapTupleHeader {
     /// Returns `true` if `HEAP_HASVARWIDTH` is set in `t_infomask`.
     pub fn has_varwidth(&self) -> bool {
         (self.t_infomask & HEAP_HASVARWIDTH) != 0
+    }
+
+    /// Returns `true` if `t_xmax` represents a row lock only, not a delete/update.
+    pub fn is_xmax_lock_only(&self) -> bool {
+        (self.t_infomask & HEAP_XMAX_LOCK_ONLY) != 0
     }
 
     /// Marks attribute `index` (0-based) as `NULL` by clearing its bit in `t_bits`.
