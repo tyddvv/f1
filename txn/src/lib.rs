@@ -1,4 +1,12 @@
-//! Transaction manager, MVCC snapshots, and concurrency control.
+//! Transaction manager, Strict 2PL heavyweight/row locking, and deadlock detection.
+
+pub mod error;
+pub mod lock;
+
+pub use error::TxnError;
+pub use lock::{
+    LockAcquireResult, LockManager, LockTag, LockWaitPolicy, RowLockMode, TableLockMode,
+};
 
 use common::Xid;
 

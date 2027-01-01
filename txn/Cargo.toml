@@ -7,7 +7,9 @@ repository.workspace = true
 description = "Transaction management, MVCC snapshots, and concurrency control"
 
 [dependencies]
+catalog = { path = "../catalog" }
 common = { path = "../common" }
+disk_manager = { package = "disk_manager", path = "../storage" }
 
 [lints]
 workspace = true
